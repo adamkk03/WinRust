@@ -15,9 +15,21 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, FindWindowW, GetWindowRect, SendMessageW, CWPRETSTRUCT, HC_ACTION, WM_COPYDATA, WM_SIZE,
-    WM_WINDOWPOSCHANGED,
+    CallNextHookEx, FindWindowW, GA_ROOT, GetAncestor, GetWindowLongW, GetWindowRect, SendMessageW, CWPRETSTRUCT,
+    GWL_STYLE, HC_ACTION, WM_COPYDATA, WM_SIZE, WM_WINDOWPOSCHANGED, WS_CHILD,
 };
+
+/// Whether `hwnd` is a real top-level window (the app's frame), not a child control. The thread processes `WM_SIZE`
+/// for its toolbar, status bar, editor control and so on; forwarding those made border-fx draw stray borders around
+/// child controls. Only the frame -- its own root, and not a `WS_CHILD` -- should be forwarded.
+fn is_top_level(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    root == hwnd && (style & WS_CHILD) == 0
+}
 
 /// The window's visible frame (DWM extended bounds, falling back to `GetWindowRect`), screen px.
 fn frame(hwnd: HWND) -> Option<RECT> {
@@ -65,7 +77,9 @@ pub extern "system" fn call_wnd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code == HC_ACTION as i32 {
         let _ = catch_unwind(|| {
             let cwp = unsafe { &*(lparam as *const CWPRETSTRUCT) };
-            if cwp.message == WM_WINDOWPOSCHANGED || cwp.message == WM_SIZE {
+            // Only the top-level frame, never child controls (toolbar/status/editor) -- those fire WM_SIZE too and
+            // produced stray borders. This also removes the extra forwards that made the frame border jitter.
+            if (cwp.message == WM_WINDOWPOSCHANGED || cwp.message == WM_SIZE) && is_top_level(cwp.hwnd) {
                 forward(cwp.hwnd);
             }
         });
