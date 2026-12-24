@@ -41,6 +41,60 @@ pub fn should_border(f: &WindowFacts, exe_lower: &str, cfg: &Config) -> bool {
         && window_list::owner_allows(f.owned, f.ex_style)
 }
 
+/// Owns the live HWND -> overlay map and keeps each overlay on its window's visible frame.
+///
+/// All methods run on the single UI thread (the win-event hook and the message loop share it),
+/// so no locking is needed. The map doubles as a simple pool: overlays are dropped only when
+/// their window goes away.
+pub struct Tracker {
+    cfg: crate::config::Config,
+    overlays: std::collections::HashMap<isize, crate::overlay::Overlay>,
+}
+
+impl Tracker {
+    pub fn new(cfg: crate::config::Config) -> Tracker {
+        Tracker { cfg, overlays: std::collections::HashMap::new() }
+    }
+
+    /// Re-evaluates one window: create/move/show its overlay, or hide/drop it if it no longer qualifies.
+    pub fn update(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) {
+        let key = hwnd as isize;
+        if hwnd.is_null() || crate::winfacts::is_own_process(hwnd) {
+            self.overlays.remove(&key);
+            return;
+        }
+        let facts = crate::winfacts::read(hwnd);
+        let exe = crate::winfacts::exe_name(hwnd);
+        if !should_border(&facts, &exe, &self.cfg) {
+            self.overlays.remove(&key);
+            return;
+        }
+        let Some(frame) = crate::geometry::visible_frame(hwnd) else {
+            self.overlays.remove(&key);
+            return;
+        };
+        let entry = self.overlays.entry(key);
+        match entry {
+            std::collections::hash_map::Entry::Occupied(mut o) => o.get_mut().place(frame),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                if let Some(mut ov) = crate::overlay::Overlay::new() {
+                    ov.place(frame);
+                    v.insert(ov);
+                }
+            }
+        }
+    }
+
+    /// Drops the overlay for a window that was destroyed.
+    pub fn remove(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) {
+        self.overlays.remove(&(hwnd as isize));
+    }
+
+    pub fn tracked_count(&self) -> usize {
+        self.overlays.values().filter(|o| o.is_visible()).count()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

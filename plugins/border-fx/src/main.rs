@@ -4,19 +4,25 @@
 //! layered overlay that rides on top of each app window, so WinRust controls the frame on Windows 10
 //! and 11 alike without touching any app's code.
 //!
-//! M0 (this commit) is the crate skeleton: the config model, the pure "which windows get a border"
-//! rule, and a single-instance message loop that no-ops. M1 adds the win-event hook, the overlay
-//! pool and the tracker; M2+ add the Direct2D paint and effects (see `winrust-borderfx-plan.md`).
+//! M1 (this commit) wires the live pipeline: a per-monitor-DPI-aware process installs a system
+//! win-event hook, seeds the tracker from the windows already open, and keeps one click-through
+//! overlay on each qualifying window's visible frame. The overlay is a flat debug fill for now;
+//! M2 replaces it with the Direct2D themed border. See `project/planning/IMPLEMENTATION.md`.
 
 #![allow(clippy::missing_safety_doc)]
 
 mod config;
+mod geometry;
+mod hook;
+mod overlay;
 mod tracker;
+mod winfacts;
 
-use windows_sys::Win32::Foundation::GetLastError;
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows_sys::Win32::Foundation::{BOOL, GetLastError, HWND, LPARAM, TRUE};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, PostQuitMessage, TranslateMessage, MSG, WM_QUIT,
+    DispatchMessageW, EnumWindows, GetMessageW, TranslateMessage, MSG,
 };
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -34,31 +40,39 @@ fn claim_single_instance() -> bool {
     }
 }
 
+/// `EnumWindows` callback: hand every top-level window to the tracker once at startup, so windows
+/// already open when border-fx launches get a border immediately (not only on their next event).
+extern "system" fn seed(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+    hook::seed_window(hwnd);
+    TRUE
+}
+
 fn main() {
     if !claim_single_instance() {
         return;
     }
+    // Physical-pixel geometry across mixed-DPI monitors: match the owner window's monitor exactly.
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
 
     // Load the look + filters; a missing/broken file falls back to the Win11 preset.
-    let _cfg = config::Config::default();
+    let cfg = config::Config::default();
+    let tracker = tracker::Tracker::new(cfg);
 
-    // M1 installs the SetWinEventHook here and builds the overlay pool.
-    // For now, run the standard message loop so the process has a live thread and can be ended cleanly.
-    let _tid = unsafe { GetCurrentThreadId() };
+    // Install the hooks (they own the tracker for the thread), then seed from the open windows.
+    let _hooks = hook::Hooks::install(tracker);
+    unsafe { EnumWindows(Some(seed), 0) };
+
     run_message_loop();
 }
 
 fn run_message_loop() {
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     unsafe {
-        // No window yet in M0, so GetMessageW will block; a WM_QUIT (posted on shutdown) ends it.
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            if msg.message == WM_QUIT {
-                break;
-            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        PostQuitMessage(0);
     }
 }
