@@ -6,3 +6,6 @@ target/
 .claude/
 CLAUDE.md
 .agent-notes/
+
+# BorderFX fork: our own working files, never for upstream PRs
+/project/

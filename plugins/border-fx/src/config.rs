@@ -1,0 +1,149 @@
+//! BorderFX configuration: the border look and the window filters.
+//!
+//! The source of truth is `%ProgramData%\WinRust\border-fx.toml`, a hand-editable UTF-8 file
+//! that is hot-reloaded while border-fx runs. A missing or broken file falls back to [`Config::default`],
+//! which is the "Win11" preset (subtle 8 px rounded accent border).
+
+/// Which effect paints the border. Each maps to an `effects::Effect` impl in later milestones.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Effect {
+    /// A plain rounded stroke in the active/inactive colour.
+    #[default]
+    Solid,
+    /// A multi-stop gradient stroke.
+    Gradient,
+    /// A soft coloured halo, stronger on the focused window.
+    Glow,
+    /// An offset, blurred drop shadow for depth on flat themes.
+    Shadow,
+    /// A blur-behind glass edge (BETA; reuses the Oxid `rust-glass` path).
+    Glass,
+    /// A slow opacity/width pulse on the focused window only.
+    Pulse,
+    /// An animated hue cycle on focus (opt-in).
+    Rainbow,
+}
+
+impl Effect {
+    pub fn parse(s: &str) -> Effect {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gradient" => Effect::Gradient,
+            "glow" => Effect::Glow,
+            "shadow" => Effect::Shadow,
+            "glass" => Effect::Glass,
+            "pulse" => Effect::Pulse,
+            "rainbow" => Effect::Rainbow,
+            _ => Effect::Solid,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Effect::Solid => "solid",
+            Effect::Gradient => "gradient",
+            Effect::Glow => "glow",
+            Effect::Shadow => "shadow",
+            Effect::Glass => "glass",
+            Effect::Pulse => "pulse",
+            Effect::Rainbow => "rainbow",
+        }
+    }
+}
+
+/// The painted look of the border.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Border {
+    pub effect: Effect,
+    /// Corner radius in logical px (0 = square). Scaled by the owner window's monitor DPI at paint time.
+    pub radius: f32,
+    /// Stroke width in logical px.
+    pub width: f32,
+    /// 0xRRGGBB of the border on the focused window.
+    pub active: u32,
+    /// 0xRRGGBB of the border on background windows.
+    pub inactive: u32,
+    /// Glow/shadow blur radius in logical px (used by Glow/Shadow/Glass).
+    pub blur: f32,
+    /// Glow/shadow strength 0.0..=1.0.
+    pub strength: f32,
+}
+
+impl Default for Border {
+    fn default() -> Self {
+        // "Win11" preset: a subtle 8 px rounded accent border.
+        Border { effect: Effect::Solid, radius: 8.0, width: 2.0, active: 0x7C5CFF, inactive: 0x3A3A44, blur: 14.0, strength: 0.8 }
+    }
+}
+
+/// Which windows get a border.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Filters {
+    /// Skip any window that covers its whole monitor (games, video players) to avoid flicker / frame cost.
+    pub skip_fullscreen: bool,
+    /// Lower-cased exe names that never get a border (anti-cheat, exclusive-fullscreen games).
+    pub deny_exe: Vec<String>,
+    /// If non-empty, ONLY these lower-cased exe names get a border.
+    pub allow_exe: Vec<String>,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Filters {
+            skip_fullscreen: true,
+            deny_exe: vec!["easyanticheat.exe".into(), "vgtray.exe".into(), "valorant.exe".into()],
+            allow_exe: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Config {
+    pub border: Border,
+    pub filters: Filters,
+}
+
+impl Config {
+    /// Whether an app with this (already lower-cased) exe name is allowed a border by the exe filters.
+    pub fn exe_allowed(&self, exe_lower: &str) -> bool {
+        if self.filters.deny_exe.iter().any(|d| d == exe_lower) {
+            return false;
+        }
+        self.filters.allow_exe.is_empty() || self.filters.allow_exe.iter().any(|a| a == exe_lower)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effect_round_trips_and_defaults_to_solid() {
+        for e in [Effect::Solid, Effect::Gradient, Effect::Glow, Effect::Shadow, Effect::Glass, Effect::Pulse, Effect::Rainbow] {
+            assert_eq!(Effect::parse(e.name()), e);
+        }
+        assert_eq!(Effect::parse("nonsense"), Effect::Solid);
+        assert_eq!(Effect::parse("GLOW"), Effect::Glow);
+    }
+
+    #[test]
+    fn default_is_the_win11_preset() {
+        let c = Config::default();
+        assert_eq!(c.border.radius, 8.0);
+        assert_eq!(c.border.effect, Effect::Solid);
+        assert!(c.filters.skip_fullscreen);
+    }
+
+    #[test]
+    fn deny_list_blocks_even_when_allow_is_empty() {
+        let c = Config::default();
+        assert!(!c.exe_allowed("valorant.exe")); // on the default deny list
+        assert!(c.exe_allowed("notepad.exe")); // allow empty => everything else passes
+    }
+
+    #[test]
+    fn allow_list_restricts_to_named_exes() {
+        let mut c = Config::default();
+        c.filters.allow_exe = vec!["chrome.exe".into()];
+        assert!(c.exe_allowed("chrome.exe"));
+        assert!(!c.exe_allowed("notepad.exe"));
+    }
+}
