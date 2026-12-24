@@ -5,6 +5,7 @@
 //! Windows 11-like buttons, tracks hover itself and sends the app WM_SYSCOMMAND on a click.
 
 use crate::capgeo::Geo;
+use crate::geometry::Rect;
 use crate::layer::{self, Layer};
 use crate::theme::Colors;
 use crate::{buttons, paint};
@@ -47,6 +48,8 @@ pub struct Caption {
     title: Layer,
     buttons: buttons::Buttons,
     painted: Option<Painted>,
+    /// Cached content width: (text, scale*100, has_icon) -> icon+text width in px, so a resize does not re-measure.
+    measured: Option<((String, u32, bool), i32)>,
 }
 
 /// A GDI font of `px` pixels in `face`.
@@ -88,14 +91,22 @@ pub fn opaque(px: &mut [u32]) {
 impl Caption {
     pub fn new(owner: HWND) -> Option<Caption> {
         let title = Layer::new(class(), WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)?;
-        Some(Caption { title, buttons: buttons::Buttons::new(owner)?, painted: None })
+        Some(Caption { title, buttons: buttons::Buttons::new(owner)?, painted: None, measured: None })
     }
 
     /// Puts the title bar on `geo` in the current look.
+    ///
+    /// The title layer is only as wide as its content (icon + text), left-anchored, NOT the whole bar width. The gap
+    /// to the buttons shows the window's own (dark) title bar underneath, already the right colour. So growing the
+    /// window wider never changes the title layer -- no repaint on a horizontal resize, which is what made the top
+    /// lag. It repaints only when the height, text, colour, focus or icon change.
     #[allow(clippy::too_many_arguments)]
     pub fn place(&mut self, owner: HWND, geo: Geo, focused: bool, colors: Colors, scale: f32, cap: crate::config::Caption, text: &str, icon: HICON) {
-        let r = geo.title();
-        let want = Painted { w: r.width(), h: r.height(), text: text.to_string(), icon: icon as isize, focused, colors, scale: (scale * 100.0) as u32 };
+        let bar = geo.title();
+        let avail = bar.width();
+        let content = self.content_width(text, scale, !icon.is_null(), avail);
+        let r = Rect { right: bar.left + content, ..bar };
+        let want = Painted { w: content, h: r.height(), text: text.to_string(), icon: icon as isize, focused, colors, scale: (scale * 100.0) as u32 };
         if self.painted.as_ref() != Some(&want) {
             let ok = self.title.push(r, |dc, px, w, h| paint_title(dc, px, w, h, &want, scale, icon));
             self.painted = ok.then_some(want);
@@ -103,6 +114,28 @@ impl Caption {
             self.title.move_to(r);
         }
         self.buttons.place(owner, geo, focused, colors, scale, cap);
+    }
+
+    /// The width the icon + title text need, capped at `avail`. Measured once per (text, scale, icon) and cached, so a
+    /// resize does not re-measure.
+    fn content_width(&mut self, text: &str, scale: f32, has_icon: bool, avail: i32) -> i32 {
+        let key = (text.to_string(), (scale * 100.0) as u32, has_icon);
+        if self.measured.as_ref().map(|(k, _)| k) != Some(&key) {
+            let sc = |v: f32| (v * scale).round() as i32;
+            let pad = sc(10.0) + if has_icon { sc(16.0) + sc(8.0) } else { 0 } + sc(8.0);
+            let tw = unsafe {
+                let screen = windows_sys::Win32::Graphics::Gdi::GetDC(std::ptr::null_mut());
+                let f = font(winrust_common::style::ui_face(), sc(12.0), 400);
+                let old = windows_sys::Win32::Graphics::Gdi::SelectObject(screen, f);
+                let (w, _) = winrust_common::dwrite::measure_text(screen, text, 4000, DT_SINGLELINE);
+                windows_sys::Win32::Graphics::Gdi::SelectObject(screen, old);
+                windows_sys::Win32::Graphics::Gdi::DeleteObject(f);
+                windows_sys::Win32::Graphics::Gdi::ReleaseDC(std::ptr::null_mut(), screen);
+                w
+            };
+            self.measured = Some((key, pad + tw));
+        }
+        self.measured.as_ref().unwrap().1.min(avail).max(1)
     }
 
     /// Stacks the title right above `below` and the buttons above the title; returns the top layer.
