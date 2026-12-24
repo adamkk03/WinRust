@@ -46,9 +46,11 @@ impl DecorEngine for DCompEngine {
             }
             if let Some(h) = self.hosts.get_mut(&key) {
                 let l = look::look(&input.border, input.dpi, input.win11, input.focused);
-                if !h.place(&self.dev, input.frame, l) {
-                    self.hosts.remove(&key); // a GPU step failed: drop the host, this window goes borderless
-                }
+                // A failed GPU step is usually transient under a fast resize (a surface/draw that lost a race). Keep
+                // the host and retry on the next event instead of destroying it -- destroying it was why the border
+                // sometimes vanished mid-drag and never came back. place() leaves its state unchanged on a miss, so
+                // the next event re-renders at the current size.
+                let _ = h.place(&self.dev, input.frame, l);
             }
         } else {
             self.hosts.remove(&key);

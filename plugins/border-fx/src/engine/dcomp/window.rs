@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use windows::Win32::Graphics::DirectComposition::{IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
 use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDPREV, GetWindow, HWND_TOP, RegisterClassW, SWP_NOACTIVATE,
@@ -44,6 +45,8 @@ pub struct Host {
     /// The look its surface was painted with, and the host rect it sits at; `None` until the first paint.
     look: Option<Look>,
     rect: Rect,
+    /// The host-local (w, h) the click-through region was last cut for (so it is only recut on a size change).
+    region: (i32, i32),
     visible: bool,
 }
 
@@ -71,7 +74,7 @@ impl Host {
             Ok((target, border))
         };
         match make() {
-            Ok((_target, border)) => Some(Host { hwnd, _target, border, look: None, rect: Rect::default(), visible: false }),
+            Ok((_target, border)) => Some(Host { hwnd, _target, border, look: None, rect: Rect::default(), region: (0, 0), visible: false }),
             Err(_) => {
                 unsafe { DestroyWindow(hwnd) };
                 None
@@ -95,9 +98,37 @@ impl Host {
         // Move/size the host window; the compositor keeps the visual glued to it.
         let flags = if self.visible { SWP_NOZORDER | SWP_NOACTIVATE } else { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW };
         unsafe { SetWindowPos(self.hwnd, null_mut(), r.left, r.top, r.width(), r.height(), flags) };
+        // The host covers the whole window, so without a window region every click over the center would hit this
+        // transparent overlay (DComp/no-redirection windows do not hit-test-through by alpha). Cut a ring-shaped
+        // region -- the window area is a hole -- so clicks pass through to the app and only the border is ours.
+        if self.region != (r.width(), r.height()) {
+            self.set_region(r.width(), r.height(), &look);
+            self.region = (r.width(), r.height());
+        }
         self.rect = r;
         self.visible = true;
         true
+    }
+
+    /// Sets the host's window region to the ring (outer rounded rect minus the inner window hole), in host-local px,
+    /// so the center is not part of the window and clicks fall through to the app.
+    fn set_region(&self, w: i32, h: i32, look: &Look) {
+        let e = look.pad + look.overlap;
+        let orad = look.outer_radius.round() as i32;
+        let irad = look.inner_radius.round() as i32;
+        unsafe {
+            let outer = if orad > 0 { CreateRoundRectRgn(0, 0, w + 1, h + 1, orad * 2, orad * 2) } else { CreateRectRgn(0, 0, w, h) };
+            let inner = if irad > 0 {
+                CreateRoundRectRgn(e, e, w - e + 1, h - e + 1, irad * 2, irad * 2)
+            } else {
+                CreateRectRgn(e, e, w - e, h - e)
+            };
+            CombineRgn(outer, outer, inner, RGN_DIFF);
+            DeleteObject(inner);
+            // SetWindowRgn takes ownership of `outer`; the system frees it. bRedraw = 0: do not force an immediate
+            // (non-composited) repaint -- the DComp Commit that follows presents the frame atomically, no flicker.
+            SetWindowRgn(self.hwnd, outer, 0);
+        }
     }
 
     /// Renders the ring into a fresh DComp surface sized `w` x `h` and sets it as the border visual's content.
