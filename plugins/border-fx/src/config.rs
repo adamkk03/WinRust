@@ -5,6 +5,11 @@
 //! which is the "Win11" preset (subtle 8 px rounded accent border).
 
 /// Which effect paints the border. Each maps to an `effects::Effect` impl in later milestones.
+///
+/// The non-`Solid` variants and the `parse`/`name` helpers are the config/theme surface that M2-M4
+/// consume (Direct2D paint, TOML parsing, share codes); M1 only constructs the default, so they are
+/// allowed to be unused until then.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Effect {
     /// A plain rounded stroke in the active/inactive colour.
@@ -24,6 +29,7 @@ pub enum Effect {
     Rainbow,
 }
 
+#[allow(dead_code)] // M2-M4 surface (paint, TOML, share codes); unit-tested already.
 impl Effect {
     pub fn parse(s: &str) -> Effect {
         match s.trim().to_ascii_lowercase().as_str() {

@@ -85,7 +85,7 @@ extern "system" fn win_event(
     _thread: u32,
     _time: u32,
 ) {
-    if hwnd.is_null() || id_object != OBJID_WINDOW as i32 || id_child != 0 {
+    if hwnd.is_null() || id_object != OBJID_WINDOW || id_child != 0 {
         return;
     }
     TRACKER.with(|t| {
