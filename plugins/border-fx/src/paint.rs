@@ -1,5 +1,5 @@
-//! Direct2D painting of one border ring into a 32-bit premultiplied DIB, which `overlay` then hands to
-//! UpdateLayeredWindow. One factory and one DC render target serve every overlay (all on the UI thread).
+//! Direct2D drawing onto a 32-bit premultiplied DIB (selected in a memory DC), for UpdateLayeredWindow.
+//! One factory and one DC render target serve every layer, all on the UI thread. Colours are 0xAARRGGBB.
 
 use crate::look::Look;
 use std::cell::RefCell;
@@ -8,8 +8,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_COMBINE_MODE_EXCLUDE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
+    D2D1_COMBINE_MODE_EXCLUDE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::HDC;
@@ -33,63 +34,98 @@ thread_local! {
     static ENGINE: RefCell<Kept> = const { RefCell::new(Kept(None)) };
 }
 
-impl Engine {
-    fn new() -> Option<Engine> {
-        let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.ok()?;
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            ..Default::default()
-        };
-        let rt = unsafe { factory.CreateDCRenderTarget(&props) }.ok()?;
-        Some(Engine { factory, rt })
+fn engine() -> Option<Engine> {
+    let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.ok()?;
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        ..Default::default()
+    };
+    let rt = unsafe { factory.CreateDCRenderTarget(&props) }.ok()?;
+    Some(Engine { factory, rt })
+}
+
+/// A rectangle in the layer's own px, as floats.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Box2 {
+    pub l: f32,
+    pub t: f32,
+    pub r: f32,
+    pub b: f32,
+}
+
+impl Box2 {
+    fn d2d(self) -> D2D_RECT_F {
+        D2D_RECT_F { left: self.l, top: self.t, right: self.r, bottom: self.b }
+    }
+}
+
+/// What a paint callback draws with.
+pub struct Canvas<'a> {
+    e: &'a Engine,
+}
+
+fn color(argb: u32) -> D2D1_COLOR_F {
+    let c = |shift: u32| ((argb >> shift) & 255) as f32 / 255.0;
+    D2D1_COLOR_F { r: c(16), g: c(8), b: c(0), a: c(24) }
+}
+
+impl Canvas<'_> {
+    fn brush(&self, argb: u32) -> Option<ID2D1SolidColorBrush> {
+        unsafe { self.e.rt.CreateSolidColorBrush(&color(argb), None) }.ok()
     }
 
-    /// The ring: the outer rounded rectangle minus the inner one.
-    fn ring(&self, w: f32, h: f32, l: &Look) -> Option<ID2D1PathGeometry> {
+    pub fn clear(&self, argb: u32) {
+        unsafe { self.e.rt.Clear(Some(&color(argb))) };
+    }
+
+    pub fn fill_round(&self, b: Box2, radius: f32, argb: u32) -> Option<()> {
+        let brush = self.brush(argb)?;
+        let rr = D2D1_ROUNDED_RECT { rect: b.d2d(), radiusX: radius, radiusY: radius };
+        unsafe { self.e.rt.FillRoundedRectangle(&rr, &brush) };
+        Some(())
+    }
+
+    /// The border ring of a `w` x `h` layer: the outer rounded rectangle minus the inner one.
+    pub fn ring(&self, w: f32, h: f32, l: &Look) -> Option<()> {
+        let f = &self.e.factory;
         let rounded = |left: f32, top: f32, right: f32, bottom: f32, r: f32| D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F { left, top, right, bottom },
             radiusX: r,
             radiusY: r,
         };
         let e = (l.pad + l.overlap) as f32;
+        let brush = self.brush(l.argb)?;
         unsafe {
-            let outer = self.factory.CreateRoundedRectangleGeometry(&rounded(0.0, 0.0, w, h, l.outer_radius)).ok()?;
-            let inner = self.factory.CreateRoundedRectangleGeometry(&rounded(e, e, w - e, h - e, l.inner_radius)).ok()?;
-            let path = self.factory.CreatePathGeometry().ok()?;
+            let outer = f.CreateRoundedRectangleGeometry(&rounded(0.0, 0.0, w, h, l.outer_radius)).ok()?;
+            let inner = f.CreateRoundedRectangleGeometry(&rounded(e, e, w - e, h - e, l.inner_radius)).ok()?;
+            let path = f.CreatePathGeometry().ok()?;
             let sink = path.Open().ok()?;
             outer.CombineWithGeometry(&inner, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink).ok()?;
             sink.Close().ok()?;
-            Some(path)
-        }
-    }
-
-    fn draw(&self, dc: HDC, w: i32, h: i32, l: &Look) -> Option<()> {
-        let ring = self.ring(w as f32, h as f32, l)?;
-        let c = |shift: u32| ((l.argb >> shift) & 255) as f32 / 255.0;
-        let color = D2D1_COLOR_F { r: c(16), g: c(8), b: c(0), a: c(24) };
-        unsafe {
-            self.rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h }).ok()?;
-            let brush = self.rt.CreateSolidColorBrush(&color, None).ok()?;
-            self.rt.BeginDraw();
-            self.rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-            self.rt.FillGeometry(&ring, &brush, None);
-            self.rt.EndDraw(None, None).ok()?;
+            self.e.rt.FillGeometry(&path, &brush, None);
         }
         Some(())
     }
 }
 
-/// Paints the ring for an overlay of `w` x `h` px into `dc`, a memory DC with a 32-bit top-down DIB selected.
-/// False if Direct2D failed; the engine is then rebuilt on the next call (a lost device, a driver reset).
-pub fn paint(dc: *mut core::ffi::c_void, w: i32, h: i32, l: &Look) -> bool {
+/// Draws with `f` into `dc` (a memory DC with a `w` x `h` 32-bit top-down DIB selected). False if Direct2D failed;
+/// the engine is then rebuilt on the next call (a lost device, a driver reset).
+pub fn draw(dc: *mut core::ffi::c_void, w: i32, h: i32, f: impl FnOnce(&Canvas) -> Option<()>) -> bool {
     ENGINE.with_borrow_mut(|kept| {
         if kept.0.is_none() {
-            kept.0 = Engine::new();
+            kept.0 = engine();
         }
-        let ok = kept.0.as_ref().is_some_and(|e| e.draw(HDC(dc), w, h, l).is_some());
+        let Some(e) = kept.0.as_ref() else { return false };
+        let ok = unsafe {
+            e.rt.BindDC(HDC(dc), &RECT { left: 0, top: 0, right: w, bottom: h }).is_ok() && {
+                e.rt.BeginDraw();
+                let drawn = f(&Canvas { e }).is_some();
+                e.rt.EndDraw(None, None).is_ok() && drawn
+            }
+        };
         if !ok {
             kept.0 = None;
         }

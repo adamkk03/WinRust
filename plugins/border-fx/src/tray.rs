@@ -91,6 +91,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -
         add(hwnd); // the taskbar restarted: put the icon back
         return 0;
     }
+    if msg == winrust_common::style::msg() {
+        // the WinRust style or colours changed (Bar settings): repaint every border and title bar in the new look
+        winrust_common::style::reload();
+        crate::hook::with_tracker(|t| t.update_all());
+        return 0;
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 

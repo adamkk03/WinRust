@@ -8,13 +8,20 @@
 #[macro_use]
 extern crate winrust_common;
 
+mod buttons;
+mod capgeo;
+mod caption;
+mod chrome;
 mod config;
 mod geometry;
 mod hook;
+mod layer;
 mod look;
+mod native;
 mod overlay;
 mod paint;
 mod rule;
+mod theme;
 mod tracker;
 mod tray;
 mod winfacts;
@@ -50,8 +57,13 @@ fn main() {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
     let _tray = tray::Tray::create();
-    // Load the look + filters; the TOML file arrives in M4, until then the Win11 preset.
-    let _hooks = hook::Hooks::install(tracker::Tracker::new(config::Config::default()));
+    // Load the look + filters; the TOML file arrives in M4, until then the Win11 preset. `--no-caption` keeps the apps'
+    // own title bars (only switched to the WinRust look by Windows itself).
+    let mut cfg = config::Config::default();
+    if std::env::args().any(|a| a == "--no-caption") {
+        cfg.caption.enabled = false;
+    }
+    let _hooks = hook::Hooks::install(tracker::Tracker::new(cfg));
     unsafe { EnumWindows(Some(seed), 0) };
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };

@@ -58,10 +58,14 @@ impl Drop for Hooks {
     }
 }
 
-fn with_tracker(f: impl FnOnce(&mut Tracker)) {
+/// Runs  on the tracker. A call that arrives while the tracker is already busy (a message pumped inside one of its
+/// own calls) is dropped rather than re-entering it; the next event catches up.
+pub fn with_tracker(f: impl FnOnce(&mut Tracker)) {
     TRACKER.with(|t| {
-        if let Some(tracker) = t.borrow_mut().as_mut() {
-            f(tracker);
+        if let Ok(mut guard) = t.try_borrow_mut() {
+            if let Some(tracker) = guard.as_mut() {
+                f(tracker);
+            }
         }
     });
 }

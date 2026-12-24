@@ -71,12 +71,38 @@ pub struct Border {
     pub blur: f32,
     /// Glow/shadow strength 0.0..=1.0.
     pub strength: f32,
+    /// Take `active` / `inactive` from the WinRust style (its accent and line colours) instead of the two values above.
+    pub follow_style: bool,
 }
 
 impl Default for Border {
     fn default() -> Self {
-        // "Win11" preset: a subtle 8 px rounded border, a calm blue on the focused window, dark grey on the rest.
-        Border { effect: Effect::Solid, radius: 8.0, width: 2.0, active: 0x5B8DEF, inactive: 0x3A3A44, blur: 14.0, strength: 0.8 }
+        // "Win11" preset: a subtle 8 px rounded border in the WinRust style's accent (focused) and line colour (the rest).
+        Border {
+            effect: Effect::Solid,
+            radius: 8.0,
+            width: 2.0,
+            active: 0x5B8DEF,
+            inactive: 0x2E2E32,
+            blur: 14.0,
+            strength: 0.8,
+            follow_style: true,
+        }
+    }
+}
+
+/// The title bar BorderFX draws over a window's own one (only where the app has a standard, system-drawn title bar).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Caption {
+    /// Replace standard title bars with the WinRust-styled one.
+    pub enabled: bool,
+    /// Switch standard title bars to Windows' dark mode underneath (what shows while a window is dragged).
+    pub dark_native: bool,
+}
+
+impl Default for Caption {
+    fn default() -> Self {
+        Caption { enabled: true, dark_native: true }
     }
 }
 
@@ -104,6 +130,7 @@ impl Default for Filters {
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Config {
     pub border: Border,
+    pub caption: Caption,
     pub filters: Filters,
 }
 

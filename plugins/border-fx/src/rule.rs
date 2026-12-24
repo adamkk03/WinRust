@@ -33,9 +33,15 @@ pub fn is_shell_class(class: &str) -> bool {
     SHELL_CLASSES.contains(&class)
 }
 
+/// Whether a decorated window also gets the border ring: not when maximized (its frame is off the screen edges, a ring
+/// would only show on a neighbouring monitor). Its title bar is still replaced.
+pub fn ring(f: &WindowFacts) -> bool {
+    !f.maximized
+}
+
 /// The rule without the exe filters: cheap, read from the window alone. Checked before the owning exe is looked up.
 pub fn shell_window(f: &WindowFacts, cfg: &Config) -> bool {
-    if !f.visible || f.maximized || f.shell {
+    if !f.visible || f.shell {
         return false;
     }
     if cfg.filters.skip_fullscreen && f.fullscreen {
@@ -51,7 +57,7 @@ pub fn shell_window(f: &WindowFacts, cfg: &Config) -> bool {
 /// The tracker runs the two halves apart (the exe is looked up only for windows that pass `shell_window`).
 #[cfg(test)]
 pub fn should_border(f: &WindowFacts, exe_lower: &str, cfg: &Config) -> bool {
-    shell_window(f, cfg) && cfg.exe_allowed(exe_lower)
+    shell_window(f, cfg) && ring(f) && cfg.exe_allowed(exe_lower)
 }
 
 #[cfg(test)]
@@ -85,8 +91,9 @@ mod tests {
     }
 
     #[test]
-    fn maximized_windows_get_nothing() {
+    fn maximized_windows_keep_their_title_bar_but_get_no_ring() {
         let f = WindowFacts { maximized: true, ..app_window() };
+        assert!(shell_window(&f, &Config::default()), "still decorated: the title bar is replaced");
         assert!(!should_border(&f, "notepad.exe", &Config::default()));
     }
 
