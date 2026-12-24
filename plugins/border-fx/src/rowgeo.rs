@@ -20,6 +20,8 @@ pub enum Row {
     Toggle(usize),
     WidthMinus,
     WidthPlus,
+    RadiusMinus,
+    RadiusPlus,
 }
 
 fn row_top(i: usize) -> i32 {
@@ -32,12 +34,20 @@ fn switch_rect(w: i32, i: usize) -> (i32, i32, i32, i32) {
     (w - PAD - SWITCH_W, top, w - PAD, top + SWITCH_H)
 }
 
-/// The minus and plus button rectangles of the width stepper (the row after the toggles).
-fn width_buttons(w: i32) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
-    let top = row_top(TOGGLES.len()) + (ROW_H - SWITCH_H) / 2;
+/// The minus and plus button rectangles of a stepper row (`n` counts from the first stepper = 0).
+fn stepper_buttons(w: i32, n: usize) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+    let top = row_top(TOGGLES.len() + n) + (ROW_H - SWITCH_H) / 2;
     let plus = (w - PAD - SWITCH_H, top, w - PAD, top + SWITCH_H);
     let minus = (w - PAD - SWITCH_H * 3 - 8, top, w - PAD - SWITCH_H * 2 - 8, top + SWITCH_H);
     (minus, plus)
+}
+
+fn width_buttons(w: i32) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+    stepper_buttons(w, 0)
+}
+
+fn radius_buttons(w: i32) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+    stepper_buttons(w, 1)
 }
 
 /// Which control is at `(x, y)` in a window of width `w`.
@@ -50,12 +60,19 @@ pub fn hit(w: i32, x: i32, y: i32) -> Option<Row> {
             return Some(Row::Toggle(i));
         }
     }
-    let (minus, plus) = width_buttons(w);
-    if inside(minus) {
+    let (wm, wp) = width_buttons(w);
+    if inside(wm) {
         return Some(Row::WidthMinus);
     }
-    if inside(plus) {
+    if inside(wp) {
         return Some(Row::WidthPlus);
+    }
+    let (rm, rp) = radius_buttons(w);
+    if inside(rm) {
+        return Some(Row::RadiusMinus);
+    }
+    if inside(rp) {
+        return Some(Row::RadiusPlus);
     }
     None
 }
@@ -65,8 +82,9 @@ pub fn draw_shapes(cv: &Canvas, w: i32, s: &Settings, c: &Colors) {
     for (i, t) in TOGGLES.iter().enumerate() {
         switch(cv, switch_rect(w, i), t.read(s), c);
     }
-    let (minus, plus) = width_buttons(w);
-    for b in [minus, plus] {
+    let (wm, wp) = width_buttons(w);
+    let (rm, rp) = radius_buttons(w);
+    for b in [wm, wp, rm, rp] {
         let bx = Box2 { l: b.0 as f32, t: b.1 as f32, r: b.2 as f32, b: b.3 as f32 };
         let _ = cv.fill_round(bx, 5.0, 0xFF00_0000 | c.hover);
     }
@@ -85,13 +103,29 @@ pub fn draw_text(dc: windows_sys::Win32::Graphics::Gdi::HDC, w: i32, s: &Setting
         text(dc, t.label, rect(PAD, top, w - PAD - 56, top + ROW_H), face, 13, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
-    let top = row_top(TOGGLES.len());
-    text(dc, "Border width", rect(PAD, top, w - 120, top + ROW_H), face, 13, c.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    let (minus, plus) = width_buttons(w);
+    stepper_text(dc, w, TOGGLES.len(), "Border width", s.width, width_buttons(w), face, c);
+    stepper_text(dc, w, TOGGLES.len() + 1, "Corner rounding", s.radius, radius_buttons(w), face, c);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stepper_text(
+    dc: windows_sys::Win32::Graphics::Gdi::HDC,
+    w: i32,
+    row: usize,
+    label: &str,
+    value: u32,
+    buttons: ((i32, i32, i32, i32), (i32, i32, i32, i32)),
+    face: &str,
+    c: &Colors,
+) {
+    let rect = |l: i32, t: i32, r: i32, b: i32| RECT { left: l, top: t, right: r, bottom: b };
+    let top = row_top(row);
+    let (minus, plus) = buttons;
+    text(dc, label, rect(PAD, top, w - 120, top + ROW_H), face, 13, c.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     text(dc, "\u{2212}", rect(minus.0, minus.1, minus.2, minus.3), face, 13, c.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     text(dc, "+", rect(plus.0, plus.1, plus.2, plus.3), face, 13, c.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     let mid = rect((minus.2 + plus.0) / 2 - 12, top, (minus.2 + plus.0) / 2 + 12, top + ROW_H);
-    text(dc, &s.width.to_string(), mid, face, 13, c.text, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    text(dc, &value.to_string(), mid, face, 13, c.text, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 }
 
 fn switch(cv: &Canvas, r: (i32, i32, i32, i32), on: bool, c: &Colors) {

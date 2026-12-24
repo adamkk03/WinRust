@@ -41,14 +41,18 @@ fn paint_windows(dc: HDC, w: i32, h: i32, s: &State) -> bool {
         for (i, slot) in s.slots().enumerate() {
             let Some((x0, x1)) = slot else { continue };
             let hot = s.hot == Some(i) && !s.disabled[i];
-            // mac_colored: keep the Windows shape + glyph, but the hover fill is the traffic-light colour per button.
-            let fill = if s.mac_colored {
+            // mac_colored: keep the Windows shape + glyph, but the fill is the traffic-light colour per button.
+            // mac_always: coloured at rest too, a shade darker on hover/press; else coloured only on hover.
+            let fill = if s.mac_colored && !s.disabled[i] {
                 let base = [MAC_MIN_FILL, MAC_MAX_FILL, MAC_CLOSE_FILL][i];
-                match (hot, s.pressed) {
-                    (true, true) => Some(theme::mix(base, 0x000000, 0.2)),
-                    (true, false) => Some(base),
-                    _ => None,
+                match (s.mac_always, hot, s.pressed) {
+                    (_, true, true) => Some(theme::mix(base, 0x000000, 0.28)),
+                    (_, true, false) => Some(theme::mix(base, 0x000000, 0.14)),
+                    (true, false, _) => Some(base),
+                    (false, false, _) => None,
                 }
+            } else if s.mac_colored {
+                None // a disabled button in mac mode: no fill
             } else {
                 match (i, hot, s.pressed) {
                     (2, true, true) => Some(theme::CLOSE_PRESSED),
@@ -72,10 +76,12 @@ fn paint_windows(dc: HDC, w: i32, h: i32, s: &State) -> bool {
         let Some((x0, x1)) = slot else { continue };
         let glyph = [MINIMIZE, if s.zoomed { RESTORE } else { MAXIMIZE }, CLOSE][i];
         let hot = s.hot == Some(i) && !s.disabled[i];
+        // a coloured fill is behind the glyph when: mac always-on, mac on hover, or the Windows red-close hover.
+        let on_fill = !s.disabled[i] && ((s.mac_colored && (s.mac_always || hot)) || (!s.mac_colored && i == 2 && hot));
         let color = if s.disabled[i] {
             theme::mix(c.bg, c.dim, 0.5)
-        } else if hot && (s.mac_colored || i == 2) {
-            0xFFFFFF // white glyph on a coloured fill (mac colours on any button, or the red close)
+        } else if on_fill {
+            0xFFFFFF // white glyph on a coloured fill
         } else if s.focused {
             c.text
         } else {

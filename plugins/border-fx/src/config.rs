@@ -163,13 +163,22 @@ pub struct Caption {
     /// For the macOS dots: when the colour shows.
     pub mac_color: MacColor,
     /// Keep the Windows button shape and glyph, but fill each with its macOS traffic-light colour (close red,
-    /// minimize amber, maximize green) on hover.
+    /// minimize amber, maximize green).
     pub mac_colored_buttons: bool,
+    /// When `mac_colored_buttons` is on: colour every button at rest (not only on hover); hover is a shade darker.
+    pub mac_always_colored: bool,
 }
 
 impl Default for Caption {
     fn default() -> Self {
-        Caption { enabled: true, dark_native: true, button_style: ButtonStyle::Windows, mac_color: MacColor::Always, mac_colored_buttons: false }
+        Caption {
+            enabled: true,
+            dark_native: true,
+            button_style: ButtonStyle::Windows,
+            mac_color: MacColor::Always,
+            mac_colored_buttons: false,
+            mac_always_colored: false,
+        }
     }
 }
 

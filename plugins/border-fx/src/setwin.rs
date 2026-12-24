@@ -6,7 +6,7 @@
 //! window turns into `tracker.update_all()`, so the borders change at once.
 
 use crate::rowgeo::{self, Row};
-use crate::settings::{Settings, TOGGLES, WIDTH_RANGE};
+use crate::settings::{RADIUS_RANGE, Settings, TOGGLES, WIDTH_RANGE};
 use crate::{paint, store, theme};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
@@ -25,7 +25,7 @@ thread_local! {
 }
 
 const W: i32 = 320;
-const H: i32 = 340;
+const H: i32 = 400;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -136,6 +136,8 @@ fn apply_hit(s: &mut Settings, hit: Row) {
         }
         Row::WidthMinus => s.width = s.width.saturating_sub(1).max(WIDTH_RANGE.0),
         Row::WidthPlus => s.width = (s.width + 1).min(WIDTH_RANGE.1),
+        Row::RadiusMinus => s.radius = s.radius.saturating_sub(1).max(RADIUS_RANGE.0),
+        Row::RadiusPlus => s.radius = (s.radius + 1).min(RADIUS_RANGE.1),
     }
 }
 

@@ -31,9 +31,13 @@ pub struct Settings {
     pub replace_titlebars: bool,
     pub dark_native: bool,
     pub skip_fullscreen: bool,
-    /// Keep the Windows button shape and glyph, but fill them with the macOS traffic-light colours on hover.
+    /// Keep the Windows button shape and glyph, but fill them with the macOS traffic-light colours.
     pub mac_colored_buttons: bool,
+    /// Colour the mac buttons at rest too (not only on hover).
+    pub mac_always_colored: bool,
     pub width: u32,
+    /// Corner radius of the border ring, logical px.
+    pub radius: u32,
 }
 
 impl Default for Settings {
@@ -45,23 +49,28 @@ impl Default for Settings {
             dark_native: true,
             skip_fullscreen: true,
             mac_colored_buttons: false,
+            mac_always_colored: false,
             width: 2,
+            radius: 8,
         }
     }
 }
 
 /// The toggles shown in the settings window, in order. `enabled` is first and governs the rest.
-pub const TOGGLES: [Toggle; 6] = [
+pub const TOGGLES: [Toggle; 7] = [
     Toggle { key: "enabled", label: "Show borders", get: |s| s.enabled, set: |s, v| s.enabled = v },
     Toggle { key: "follow_style", label: "Match the WinRust style", get: |s| s.follow_style, set: |s, v| s.follow_style = v },
     Toggle { key: "replace_titlebars", label: "Replace title bars", get: |s| s.replace_titlebars, set: |s, v| s.replace_titlebars = v },
     Toggle { key: "dark_native", label: "Darken other title bars", get: |s| s.dark_native, set: |s, v| s.dark_native = v },
     Toggle { key: "skip_fullscreen", label: "Skip full-screen windows", get: |s| s.skip_fullscreen, set: |s, v| s.skip_fullscreen = v },
     Toggle { key: "mac_colored_buttons", label: "macOS button colours", get: |s| s.mac_colored_buttons, set: |s, v| s.mac_colored_buttons = v },
+    Toggle { key: "mac_always_colored", label: "Always colour the buttons", get: |s| s.mac_always_colored, set: |s, v| s.mac_always_colored = v },
 ];
 
-/// The lowest and highest border width (logical px) the slider offers.
+/// The lowest and highest border width (logical px) the stepper offers.
 pub const WIDTH_RANGE: (u32, u32) = (1, 6);
+/// The lowest and highest corner radius (logical px) the stepper offers.
+pub const RADIUS_RANGE: (u32, u32) = (0, 20);
 
 impl Settings {
     /// Parses the `key=value` file (unknown keys and junk ignored; missing keys keep the default).
@@ -75,6 +84,11 @@ impl Settings {
                 "width" => {
                     if let Ok(w) = v.parse::<u32>() {
                         s.width = w.clamp(WIDTH_RANGE.0, WIDTH_RANGE.1);
+                    }
+                }
+                "radius" => {
+                    if let Ok(r) = v.parse::<u32>() {
+                        s.radius = r.clamp(RADIUS_RANGE.0, RADIUS_RANGE.1);
                     }
                 }
                 _ => {
@@ -93,6 +107,7 @@ impl Settings {
             let _ = writeln!(out, "{}={}", t.key, if t.read(&self) { 1 } else { 0 });
         }
         let _ = writeln!(out, "width={}", self.width);
+        let _ = writeln!(out, "radius={}", self.radius);
         out
     }
 
@@ -102,10 +117,12 @@ impl Settings {
         cfg.enabled = self.enabled;
         cfg.border.follow_style = self.follow_style;
         cfg.border.width = self.width as f32;
+        cfg.border.radius = self.radius as f32;
         cfg.caption.enabled = self.replace_titlebars;
         cfg.caption.dark_native = self.dark_native;
         cfg.caption.button_style = ButtonStyle::Windows; // the macOS dot style is shelved for now
         cfg.caption.mac_colored_buttons = self.mac_colored_buttons;
+        cfg.caption.mac_always_colored = self.mac_always_colored;
         let _ = MacColor::Always; // the Mac dot colour mode is unused while the dot style is shelved
         cfg.filters.skip_fullscreen = self.skip_fullscreen;
     }
@@ -119,8 +136,22 @@ mod tests {
     fn round_trips_through_the_file() {
         let mut s = Settings::default();
         s.replace_titlebars = false;
+        s.mac_colored_buttons = true;
+        s.mac_always_colored = true;
         s.width = 4;
+        s.radius = 14;
         assert_eq!(Settings::parse(&s.to_text()), s);
+    }
+
+    #[test]
+    fn radius_is_clamped_and_applied() {
+        assert_eq!(Settings::parse("radius=99").radius, RADIUS_RANGE.1);
+        assert_eq!(Settings::parse("radius=0").radius, 0);
+        let mut cfg = crate::config::Config::default();
+        let mut s = Settings::default();
+        s.radius = 12;
+        s.apply_to(&mut cfg);
+        assert_eq!(cfg.border.radius, 12.0);
     }
 
     #[test]
