@@ -32,6 +32,7 @@ pub(crate) struct State {
     pub(crate) disabled: [bool; 3],
     pub(crate) style: crate::config::ButtonStyle,
     pub(crate) mac_color: crate::config::MacColor,
+    pub(crate) mac_colored: bool,
     pub(crate) hot: Option<usize>,
     pub(crate) pressed: bool,
     pub(crate) tracking: bool,
@@ -65,14 +66,14 @@ impl Buttons {
         let key = self.layer.hwnd as isize;
         let zoomed = unsafe { IsZoomed(owner) } != 0;
         let disabled = crate::chrome::disabled(owner);
-        let (style, mac_color) = (cap.button_style, cap.mac_color);
+        let (style, mac_color, mac_colored) = (cap.button_style, cap.mac_color, cap.mac_colored_buttons);
         let (s, changed) = STATES.with_borrow_mut(|m| {
             let old = m.get(&key).copied();
-            let mut s = old.unwrap_or(State { owner, geo, focused, colors, scale, zoomed, disabled, style, mac_color, hot: None, pressed: false, tracking: false });
+            let mut s = old.unwrap_or(State { owner, geo, focused, colors, scale, zoomed, disabled, style, mac_color, mac_colored, hot: None, pressed: false, tracking: false });
             let looks_same = old.is_some_and(|o| {
-                o.geo.buttons.width() == geo.buttons.width() && o.geo.buttons.height() == geo.buttons.height() && o.focused == focused && o.colors == colors && o.zoomed == zoomed && o.disabled == disabled && o.style == style && o.mac_color == mac_color
+                o.geo.buttons.width() == geo.buttons.width() && o.geo.buttons.height() == geo.buttons.height() && o.focused == focused && o.colors == colors && o.zoomed == zoomed && o.disabled == disabled && o.style == style && o.mac_color == mac_color && o.mac_colored == mac_colored
             });
-            (s.owner, s.geo, s.focused, s.colors, s.scale, s.zoomed, s.disabled, s.style, s.mac_color) = (owner, geo, focused, colors, scale, zoomed, disabled, style, mac_color);
+            (s.owner, s.geo, s.focused, s.colors, s.scale, s.zoomed, s.disabled, s.style, s.mac_color, s.mac_colored) = (owner, geo, focused, colors, scale, zoomed, disabled, style, mac_color, mac_colored);
             m.insert(key, s);
             (s, !looks_same)
         });

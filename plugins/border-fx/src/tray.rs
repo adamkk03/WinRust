@@ -93,9 +93,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -
         return 0;
     }
     if msg == winrust_common::style::msg() {
-        // the WinRust style or colours changed (Bar settings): repaint every border and title bar in the new look
+        // the WinRust style/colours OR our own settings changed: re-read the settings file and the style, then
+        // re-evaluate every window so the change takes effect without a restart.
         winrust_common::style::reload();
-        crate::hook::with_tracker(|t| t.update_all());
+        crate::hook::with_tracker(|t| t.reload());
         return 0;
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

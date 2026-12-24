@@ -9,6 +9,10 @@ use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_SINGLELINE, DT_VCENTER, HDC};
 
 const GLYPH_FACE: &str = "Segoe MDL2 Assets";
+// macOS traffic-light colours used for the "mac colours on the normal buttons" option (minimize, maximize, close).
+const MAC_MIN_FILL: u32 = 0xFEBC2E;
+const MAC_MAX_FILL: u32 = 0x28C840;
+const MAC_CLOSE_FILL: u32 = 0xFF5F57;
 const MINIMIZE: &str = "\u{E921}";
 const MAXIMIZE: &str = "\u{E922}";
 const RESTORE: &str = "\u{E923}";
@@ -37,12 +41,22 @@ fn paint_windows(dc: HDC, w: i32, h: i32, s: &State) -> bool {
         for (i, slot) in s.slots().enumerate() {
             let Some((x0, x1)) = slot else { continue };
             let hot = s.hot == Some(i) && !s.disabled[i];
-            let fill = match (i, hot, s.pressed) {
-                (2, true, true) => Some(theme::CLOSE_PRESSED),
-                (2, true, false) => Some(theme::CLOSE_HOT),
-                (_, true, true) => Some(c.pressed),
-                (_, true, false) => Some(c.hover),
-                _ => None,
+            // mac_colored: keep the Windows shape + glyph, but the hover fill is the traffic-light colour per button.
+            let fill = if s.mac_colored {
+                let base = [MAC_MIN_FILL, MAC_MAX_FILL, MAC_CLOSE_FILL][i];
+                match (hot, s.pressed) {
+                    (true, true) => Some(theme::mix(base, 0x000000, 0.2)),
+                    (true, false) => Some(base),
+                    _ => None,
+                }
+            } else {
+                match (i, hot, s.pressed) {
+                    (2, true, true) => Some(theme::CLOSE_PRESSED),
+                    (2, true, false) => Some(theme::CLOSE_HOT),
+                    (_, true, true) => Some(c.pressed),
+                    (_, true, false) => Some(c.hover),
+                    _ => None,
+                }
             };
             if let Some(f) = fill {
                 let pill = Box2 { l: x0 as f32 + inset, t: inset, r: x1 as f32 - inset, b: h as f32 - inset };
@@ -57,10 +71,11 @@ fn paint_windows(dc: HDC, w: i32, h: i32, s: &State) -> bool {
     for (i, slot) in s.slots().enumerate() {
         let Some((x0, x1)) = slot else { continue };
         let glyph = [MINIMIZE, if s.zoomed { RESTORE } else { MAXIMIZE }, CLOSE][i];
+        let hot = s.hot == Some(i) && !s.disabled[i];
         let color = if s.disabled[i] {
             theme::mix(c.bg, c.dim, 0.5)
-        } else if i == 2 && s.hot == Some(2) {
-            0xFFFFFF
+        } else if hot && (s.mac_colored || i == 2) {
+            0xFFFFFF // white glyph on a coloured fill (mac colours on any button, or the red close)
         } else if s.focused {
             c.text
         } else {

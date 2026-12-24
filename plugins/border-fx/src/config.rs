@@ -157,15 +157,19 @@ pub struct Caption {
     pub enabled: bool,
     /// Switch standard title bars to Windows' dark mode underneath (what shows while a window is dragged).
     pub dark_native: bool,
-    /// Windows-11 glyph buttons or macOS traffic-light dots.
+    /// Windows-11 glyph buttons or macOS traffic-light dots. (The Mac dot style is shelved for now; the tray does not
+    /// offer it. Kept for later.)
     pub button_style: ButtonStyle,
     /// For the macOS dots: when the colour shows.
     pub mac_color: MacColor,
+    /// Keep the Windows button shape and glyph, but fill each with its macOS traffic-light colour (close red,
+    /// minimize amber, maximize green) on hover.
+    pub mac_colored_buttons: bool,
 }
 
 impl Default for Caption {
     fn default() -> Self {
-        Caption { enabled: true, dark_native: true, button_style: ButtonStyle::Windows, mac_color: MacColor::Always }
+        Caption { enabled: true, dark_native: true, button_style: ButtonStyle::Windows, mac_color: MacColor::Always, mac_colored_buttons: false }
     }
 }
 
@@ -190,11 +194,19 @@ impl Default for Filters {
     }
 }
 
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Config {
+    /// The master switch: when false, BorderFX puts nothing on any window.
+    pub enabled: bool,
     pub border: Border,
     pub caption: Caption,
     pub filters: Filters,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { enabled: true, border: Border::default(), caption: Caption::default(), filters: Filters::default() }
+    }
 }
 
 impl Config {

@@ -46,6 +46,13 @@ impl Tracker {
         Tracker { cfg, win11: winrust_common::win11(), foreground, decors: HashMap::new(), infos: HashMap::new() }
     }
 
+    /// Re-reads the settings file into `self.cfg`, then re-evaluates every window, so a change in the settings window
+    /// (or a WinRust style change) takes effect at once without a restart.
+    pub fn reload(&mut self) {
+        self.cfg = Config::load();
+        self.update_all();
+    }
+
     /// Re-evaluates one window: paints, moves and stacks its decor, or takes it off if the window no longer qualifies.
     pub fn update(&mut self, hwnd: HWND) {
         let key = hwnd as isize;
@@ -74,12 +81,13 @@ impl Tracker {
         let (cfg, win11) = (&self.cfg, self.win11);
         let d = self.decors.entry(key).or_default();
 
-        // the ring, in the style's background colour (exactly the title-bar background), focused or not
+        // the ring, in the style's background colour (exactly the title-bar background), focused or not.
+        // "Show borders" (cfg.enabled) gates it; a maximized window never rings (rule::ring).
         let mut border = cfg.border;
         if border.follow_style {
             (border.active, border.inactive) = (colors.bg, colors.bg);
         }
-        if rule::ring(&facts) {
+        if cfg.enabled && rule::ring(&facts) {
             if d.border.is_none() {
                 d.border = Overlay::new();
             }
@@ -114,6 +122,8 @@ impl Tracker {
         if geo.is_some() && cfg.caption.dark_native {
             let (bg, text) = (theme::colorref_of(colors.bg), theme::colorref_of(colors.text));
             d.native = native::apply(hwnd, win11, colors.dark, bg, text, d.native);
+        } else if let Some(c) = d.native.take() {
+            native::restore(hwnd, c); // the toggle was turned off: put Windows' own title bar back
         }
         stack(hwnd, d);
     }
