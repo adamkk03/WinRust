@@ -26,6 +26,10 @@ pub struct WindowFacts {
     pub fullscreen: bool,
     /// A window class of the shell itself (see [`is_shell_class`]).
     pub shell: bool,
+    /// A real top-level window (its own root, not a `WS_CHILD`): only these get decorated. A child control (a
+    /// toolbar, a status bar, an editor pane, a docked panel) is never bordered, even if it is momentarily visible
+    /// and titled. This is what stops stray borders around sub-windows.
+    pub top_level: bool,
 }
 
 /// Whether `class` is one of the shell's own windows (the desktop, the taskbars).
@@ -41,7 +45,7 @@ pub fn ring(f: &WindowFacts) -> bool {
 
 /// The rule without the exe filters: cheap, read from the window alone. Checked before the owning exe is looked up.
 pub fn shell_window(f: &WindowFacts, cfg: &Config) -> bool {
-    if !f.visible || f.shell {
+    if !f.visible || f.shell || !f.top_level {
         return false;
     }
     if cfg.filters.skip_fullscreen && f.fullscreen {
@@ -76,6 +80,7 @@ mod tests {
             maximized: false,
             fullscreen: false,
             shell: false,
+            top_level: true,
         }
     }
 
@@ -88,6 +93,14 @@ mod tests {
     fn invisible_windows_get_nothing() {
         let f = WindowFacts { visible: false, ..app_window() };
         assert!(!should_border(&f, "notepad.exe", &Config::default()));
+    }
+
+    #[test]
+    fn child_and_sub_windows_never_get_a_border() {
+        // a titled, visible child control (a docked panel, a toolbar) must not be bordered
+        let f = WindowFacts { top_level: false, ..app_window() };
+        assert!(!shell_window(&f, &Config::default()));
+        assert!(!should_border(&f, "notepad++.exe", &Config::default()));
     }
 
     #[test]

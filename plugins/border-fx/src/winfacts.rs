@@ -10,23 +10,25 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+    GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetWindow, GetWindowLongW,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, WS_CHILD,
 };
 
 /// Reads the window-list facts of `hwnd` straight from Win32.
 pub fn read(hwnd: HWND) -> WindowFacts {
     unsafe {
         let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && !cloaked(hwnd);
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         WindowFacts {
             has_title: GetWindowTextLengthW(hwnd) > 0,
             ex_style: GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
-            style: GetWindowLongW(hwnd, GWL_STYLE) as u32,
+            style,
             owned: !GetWindow(hwnd, GW_OWNER).is_null(),
             visible,
             maximized: IsZoomed(hwnd) != 0,
             fullscreen: visible && is_fullscreen(hwnd),
             shell: is_shell_class(&class(hwnd)),
+            top_level: GetAncestor(hwnd, GA_ROOT) == hwnd && (style & WS_CHILD) == 0,
         }
     }
 }
