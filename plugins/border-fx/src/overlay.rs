@@ -56,8 +56,4 @@ impl Overlay {
         self.layer.stack_above(below);
         self.layer.hwnd
     }
-
-    pub fn is_visible(&self) -> bool {
-        self.layer.visible
-    }
 }

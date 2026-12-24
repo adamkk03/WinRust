@@ -14,6 +14,7 @@ mod capgeo;
 mod caption;
 mod chrome;
 mod config;
+mod engine;
 mod geometry;
 mod hook;
 mod layer;
