@@ -88,25 +88,34 @@ impl Host {
     pub fn place(&mut self, dev: &Devices, frame: Rect, look: Look) -> bool {
         let p = look.pad;
         let r = Rect { left: frame.left - p, top: frame.top - p, right: frame.right + p, bottom: frame.bottom + p };
-        let resized = r.width() != self.rect.width() || r.height() != self.rect.height();
-        if resized || self.look != Some(look) {
-            if !self.render(dev, r.width(), r.height(), &look) {
-                return false;
-            }
-            self.look = Some(look);
+        let (w, h) = (r.width(), r.height());
+        if w <= 0 || h <= 0 {
+            return false;
         }
-        // Move/size the host window; the compositor keeps the visual glued to it.
+        let resized = w != self.rect.width() || h != self.rect.height();
+
+        // GEOMETRY ALWAYS FOLLOWS THE WINDOW FIRST. Moving/sizing the host and cutting the click-through region are
+        // cheap and never fail; the GPU surface render below may lose a race under a fast resize. Doing geometry first
+        // means the ring stays glued to the window even on a render miss -- the earlier order returned before this and
+        // left the border frozen off to the side.
         let flags = if self.visible { SWP_NOZORDER | SWP_NOACTIVATE } else { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW };
-        unsafe { SetWindowPos(self.hwnd, null_mut(), r.left, r.top, r.width(), r.height(), flags) };
-        // The host covers the whole window, so without a window region every click over the center would hit this
-        // transparent overlay (DComp/no-redirection windows do not hit-test-through by alpha). Cut a ring-shaped
-        // region -- the window area is a hole -- so clicks pass through to the app and only the border is ours.
-        if self.region != (r.width(), r.height()) {
-            self.set_region(r.width(), r.height(), &look);
-            self.region = (r.width(), r.height());
+        unsafe { SetWindowPos(self.hwnd, null_mut(), r.left, r.top, w, h, flags) };
+        if self.region != (w, h) {
+            self.set_region(w, h, &look);
+            self.region = (w, h);
         }
         self.rect = r;
         self.visible = true;
+
+        // Then the ring content, only when the size or look changed. A miss leaves `look` unchanged so the next event
+        // re-renders at the current size; the geometry above already tracks the window regardless.
+        if resized || self.look != Some(look) {
+            if self.render(dev, w, h, &look) {
+                self.look = Some(look);
+            } else {
+                return false;
+            }
+        }
         true
     }
 
