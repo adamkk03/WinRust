@@ -1,65 +1,86 @@
-//! The DirectComposition decor engine (Windows 10 target): the border ring is a GPU visual the DWM composites, so a
-//! resize is a cheap move + `Commit()` with no per-event CPU repaint. This is milestone M3.2 -- border only; the title
-//! bar and caption buttons are still drawn by the layered engine until M3.3 moves them into the visual tree too.
+//! The DirectComposition decor engine (Windows 10 target): the border ring and the click-through title bar are GPU
+//! visuals under one per-window host that the DWM composites atomically in a single `Commit()`. Caption buttons still
+//! use the layered window until M3.3b converts their window to a DComp host too.
 //!
 //! The shared devices are created once. If that fails (no GPU, remote desktop, a policy block) the whole engine fails
-//! to build and the picker uses the layered engine instead (M3.7 fallback). A per-window GPU failure drops that
-//! window's host and leaves it borderless rather than crashing.
+//! to build and the picker uses the layered engine instead (M3.7 fallback). A transient per-window GPU failure keeps
+//! the host and retries on the next event rather than dropping it mid-drag.
 
 mod device;
 mod ring;
+mod text;
+mod title;
 mod window;
 
-use super::layered::LayeredEngine;
 use super::{DecorEngine, DecorInput};
+use crate::buttons::Buttons;
 use crate::look;
 use device::Devices;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use title::TitleSpec;
 use window::Host;
 use windows_sys::Win32::Foundation::HWND;
 
 pub struct DCompEngine {
     dev: Devices,
-    /// The border host per window (the DComp part).
+    /// The click-through DComp host per window (border ring + title bar visuals).
     hosts: HashMap<isize, Host>,
-    /// Title bar + buttons still ride on the layered engine, told never to draw a border.
-    captions: LayeredEngine,
+    /// Caption buttons stay on their own interactive window (converted to a DComp host in M3.3b).
+    buttons: HashMap<isize, Buttons>,
 }
 
 impl DCompEngine {
     /// Builds the engine, or `None` if DirectComposition is unavailable on this machine.
     pub fn create() -> Option<DCompEngine> {
-        Some(DCompEngine { dev: Devices::create()?, hosts: HashMap::new(), captions: LayeredEngine::new() })
+        Some(DCompEngine { dev: Devices::create()?, hosts: HashMap::new(), buttons: HashMap::new() })
     }
 }
 
 impl DecorEngine for DCompEngine {
     fn apply(&mut self, input: &DecorInput) {
         let key = input.hwnd as isize;
+        let cap_geo = input.geo.filter(|_| input.want_caption);
 
-        // The border ring as a composed visual.
-        if input.want_border {
-            if !self.hosts.contains_key(&key) {
+        // Border ring + click-through title bar share one DComp host per window.
+        if input.want_border || cap_geo.is_some() {
+            if let Entry::Vacant(e) = self.hosts.entry(key) {
                 if let Some(h) = Host::new(&self.dev) {
-                    self.hosts.insert(key, h);
+                    e.insert(h);
                 }
             }
             if let Some(h) = self.hosts.get_mut(&key) {
-                let l = look::look(&input.border, input.dpi, input.win11, input.focused);
-                // A failed GPU step is usually transient under a fast resize (a surface/draw that lost a race). Keep
-                // the host and retry on the next event instead of destroying it -- destroying it was why the border
-                // sometimes vanished mid-drag and never came back. place() leaves its state unchanged on a miss, so
-                // the next event re-renders at the current size.
-                let _ = h.place(input.frame, l);
+                let border = input.want_border.then(|| look::look(&input.border, input.dpi, input.win11, input.focused));
+                let title = cap_geo.map(|g| TitleSpec {
+                    rect: g.title(),
+                    text: input.title,
+                    icon: input.icon,
+                    focused: input.focused,
+                    colors: input.colors,
+                    scale: input.scale,
+                });
+                let _ = h.place(&self.dev, input.frame, border, title);
             }
         } else {
             self.hosts.remove(&key);
         }
 
-        // The title bar + buttons through the layered engine, with the border suppressed.
-        let mut cap = DecorInput { want_border: false, ..copy_input(input) };
-        cap.title = input.title;
-        self.captions.apply(&cap);
+        // Interactive caption buttons (layered until M3.3b).
+        match cap_geo {
+            Some(g) => {
+                if let Entry::Vacant(e) = self.buttons.entry(key) {
+                    if let Some(b) = Buttons::new(input.hwnd) {
+                        e.insert(b);
+                    }
+                }
+                if let Some(b) = self.buttons.get_mut(&key) {
+                    b.place(input.hwnd, g, input.focused, input.colors, input.scale, input.caption);
+                }
+            }
+            None => {
+                self.buttons.remove(&key);
+            }
+        }
 
         // One commit flushes every visual change made this update.
         self.dev.commit();
@@ -68,44 +89,29 @@ impl DecorEngine for DCompEngine {
     }
 
     fn remove(&mut self, hwnd: HWND) {
-        self.hosts.remove(&(hwnd as isize));
-        self.captions.remove(hwnd);
+        let key = hwnd as isize;
+        self.hosts.remove(&key);
+        self.buttons.remove(&key);
         self.dev.commit();
     }
 
     fn forget(&mut self, hwnd: HWND) {
-        self.hosts.remove(&(hwnd as isize));
-        self.captions.forget(hwnd);
+        let key = hwnd as isize;
+        self.hosts.remove(&key);
+        self.buttons.remove(&key);
         self.dev.commit();
     }
 
     fn restack(&mut self, hwnd: HWND) {
-        // Border host right above the window, then the caption layers above the host.
+        // DComp host (border + title) right above the window, then the caption buttons above the host.
+        let key = hwnd as isize;
         let mut below = hwnd;
-        if let Some(h) = self.hosts.get_mut(&(hwnd as isize)) {
+        if let Some(h) = self.hosts.get_mut(&key) {
             h.stack_above(below);
             below = h.hwnd();
         }
-        self.captions.restack_above(hwnd, below);
-    }
-}
-
-/// A shallow copy of a `DecorInput` for the caption sub-engine (same lifetime as the original borrow).
-fn copy_input<'a>(i: &DecorInput<'a>) -> DecorInput<'a> {
-    DecorInput {
-        hwnd: i.hwnd,
-        frame: i.frame,
-        scale: i.scale,
-        dpi: i.dpi,
-        focused: i.focused,
-        win11: i.win11,
-        border: i.border,
-        want_border: i.want_border,
-        caption: i.caption,
-        geo: i.geo,
-        want_caption: i.want_caption,
-        title: i.title,
-        icon: i.icon,
-        colors: i.colors,
+        if let Some(b) = self.buttons.get_mut(&key) {
+            b.stack_above(below);
+        }
     }
 }

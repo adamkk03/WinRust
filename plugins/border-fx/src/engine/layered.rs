@@ -91,14 +91,4 @@ impl LayeredEngine {
             c.stack_above(below);
         }
     }
-
-    /// Stacks only this window's caption layers above `below`, ignoring any border. Used by the DComp engine, which
-    /// draws the border itself and hands its host window as the base to stack the caption on.
-    pub fn restack_above(&mut self, hwnd: HWND, below: HWND) {
-        if let Some(d) = self.decor.get_mut(&(hwnd as isize)) {
-            if let Some(c) = d.caption.as_mut() {
-                c.stack_above(below);
-            }
-        }
-    }
 }
