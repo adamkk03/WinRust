@@ -203,6 +203,20 @@ impl Default for Filters {
     }
 }
 
+/// Opt-in per-app DLL injection for perfect resize glue (M3.8). OFF by default and never applied to anti-cheat/games
+/// (`Filters::deny_exe`) or protected/system processes (`inject::protected`). See `project/planning/INJECTION.md`.
+/// Off by default: `enabled` is false, both lists empty (the derived `Default`), so nothing is ever injected until the
+/// user turns it on and names an app.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Inject {
+    /// Master switch for injection. When false, no process is ever injected (the default, the overlay-only behaviour).
+    pub enabled: bool,
+    /// Lower-cased exe names allowed to be injected. Empty + `enabled` = nothing is injected (the user must name apps).
+    pub allow_exe: Vec<String>,
+    /// If set, inject ONLY this one lower-cased exe and ignore `allow_exe` -- the "test on one app" mode.
+    pub test_exe: Option<String>,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Config {
     /// The master switch: when false, BorderFX puts nothing on any window.
@@ -210,11 +224,18 @@ pub struct Config {
     pub border: Border,
     pub caption: Caption,
     pub filters: Filters,
+    pub inject: Inject,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: true, border: Border::default(), caption: Caption::default(), filters: Filters::default() }
+        Config {
+            enabled: true,
+            border: Border::default(),
+            caption: Caption::default(),
+            filters: Filters::default(),
+            inject: Inject::default(),
+        }
     }
 }
 
@@ -232,6 +253,27 @@ impl Config {
             return false;
         }
         self.filters.allow_exe.is_empty() || self.filters.allow_exe.iter().any(|a| a == exe_lower)
+    }
+
+    /// Whether this (already lower-cased) exe name should be DLL-injected for in-frame resize (M3.8). The gates, in
+    /// order: injection must be enabled; a hard-protected process is never injected; the border deny-list
+    /// (anti-cheat/games) is honoured and cannot be overridden; a set `test_exe` narrows to exactly one app;
+    /// otherwise the exe must be in `allow_exe` (empty => nothing). This is the pure policy; the runtime adds the
+    /// elevation/UIPI and open-rights checks that need the live process.
+    ///
+    /// Consumed by the injector in M3.8.3; unit-tested already, so allowed to be unused until the injector lands.
+    #[allow(dead_code)]
+    pub fn should_inject(&self, exe_lower: &str) -> bool {
+        if !self.inject.enabled || crate::inject::protected::is_protected_exe(exe_lower) {
+            return false;
+        }
+        if self.filters.deny_exe.iter().any(|d| d == exe_lower) {
+            return false;
+        }
+        match &self.inject.test_exe {
+            Some(t) => t == exe_lower,
+            None => self.inject.allow_exe.iter().any(|a| a == exe_lower),
+        }
     }
 }
 
@@ -269,5 +311,42 @@ mod tests {
         c.filters.allow_exe = vec!["chrome.exe".into()];
         assert!(c.exe_allowed("chrome.exe"));
         assert!(!c.exe_allowed("notepad.exe"));
+    }
+
+    #[test]
+    fn injection_is_off_by_default() {
+        let c = Config::default();
+        assert!(!c.inject.enabled);
+        assert!(!c.should_inject("notepad.exe"), "nothing is injected while disabled");
+    }
+
+    #[test]
+    fn injection_needs_an_explicit_allow_or_test_exe() {
+        let mut c = Config::default();
+        c.inject.enabled = true;
+        assert!(!c.should_inject("notepad.exe"), "enabled but no allow/test list => nothing");
+        c.inject.allow_exe = vec!["notepad.exe".into()];
+        assert!(c.should_inject("notepad.exe"));
+        assert!(!c.should_inject("chrome.exe"));
+    }
+
+    #[test]
+    fn test_exe_narrows_to_exactly_one_app() {
+        let mut c = Config::default();
+        c.inject.enabled = true;
+        c.inject.allow_exe = vec!["chrome.exe".into(), "code.exe".into()];
+        c.inject.test_exe = Some("notepad.exe".into());
+        assert!(c.should_inject("notepad.exe"));
+        assert!(!c.should_inject("chrome.exe"), "test_exe overrides the allow list");
+    }
+
+    #[test]
+    fn deny_list_and_protected_win_over_any_injection_request() {
+        let mut c = Config::default();
+        c.inject.enabled = true;
+        c.inject.allow_exe = vec!["valorant.exe".into(), "dwm.exe".into()];
+        c.inject.test_exe = Some("dwm.exe".into());
+        assert!(!c.should_inject("valorant.exe"), "anti-cheat/game deny-list is never overridden");
+        assert!(!c.should_inject("dwm.exe"), "protected process is never injected, even as test_exe");
     }
 }
