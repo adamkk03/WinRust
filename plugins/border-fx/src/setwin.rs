@@ -25,7 +25,7 @@ thread_local! {
 }
 
 const W: i32 = 320;
-const H: i32 = 260;
+const H: i32 = 340;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()

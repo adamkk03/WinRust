@@ -92,6 +92,64 @@ impl Default for Border {
     }
 }
 
+/// How the caption buttons look.
+///
+/// `parse`/`name` and the full `MacColor::Never` are the TOML surface M4 reads; the tray settings use bool toggles,
+/// so they are allowed to be unused until then.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ButtonStyle {
+    /// Windows 11: a glyph, a rounded hover/press fill (red on close).
+    #[default]
+    Windows,
+    /// macOS "traffic lights": three coloured dots (close red, minimize amber, maximize green).
+    Mac,
+}
+
+#[allow(dead_code)]
+impl ButtonStyle {
+    pub fn parse(s: &str) -> ButtonStyle {
+        if s.trim().eq_ignore_ascii_case("mac") { ButtonStyle::Mac } else { ButtonStyle::Windows }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            ButtonStyle::Windows => "windows",
+            ButtonStyle::Mac => "mac",
+        }
+    }
+}
+
+/// When the macOS dots show their colour (otherwise they are a neutral grey, like macOS when the window is not focused).
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MacColor {
+    /// Always coloured.
+    #[default]
+    Always,
+    /// Coloured only while the pointer is over the button group (macOS's own behaviour, roughly).
+    OnHover,
+    /// Never coloured: always the neutral grey dots.
+    Never,
+}
+
+#[allow(dead_code)]
+impl MacColor {
+    pub fn parse(s: &str) -> MacColor {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hover" | "on_hover" => MacColor::OnHover,
+            "never" => MacColor::Never,
+            _ => MacColor::Always,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            MacColor::Always => "always",
+            MacColor::OnHover => "hover",
+            MacColor::Never => "never",
+        }
+    }
+}
+
 /// The title bar BorderFX draws over a window's own one (only where the app has a standard, system-drawn title bar).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Caption {
@@ -99,11 +157,15 @@ pub struct Caption {
     pub enabled: bool,
     /// Switch standard title bars to Windows' dark mode underneath (what shows while a window is dragged).
     pub dark_native: bool,
+    /// Windows-11 glyph buttons or macOS traffic-light dots.
+    pub button_style: ButtonStyle,
+    /// For the macOS dots: when the colour shows.
+    pub mac_color: MacColor,
 }
 
 impl Default for Caption {
     fn default() -> Self {
-        Caption { enabled: true, dark_native: true }
+        Caption { enabled: true, dark_native: true, button_style: ButtonStyle::Windows, mac_color: MacColor::Always }
     }
 }
 

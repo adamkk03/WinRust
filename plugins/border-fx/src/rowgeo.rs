@@ -1,7 +1,7 @@
 //! Layout and hit-testing for the settings window: where each toggle row and the width stepper sit, kept apart from the
 //! drawing and the Win32 so the geometry is tested on any host.
 
-use crate::caption::text;
+use crate::caption::text_opaque as text;
 use crate::paint::{Box2, Canvas};
 use crate::settings::{Settings, TOGGLES};
 use crate::theme::Colors;
@@ -69,7 +69,7 @@ pub fn draw(cv: &Canvas, dc: windows_sys::Win32::Graphics::Gdi::HDC, w: i32, s: 
     for (i, t) in TOGGLES.iter().enumerate() {
         let on = t.read(s);
         let dim = !s.enabled && i != 0; // while off, the rest look disabled
-        let label = if dim { crate::theme::mix(c.bg, c.text, 0.35) } else { c.text };
+        let label = if dim { crate::theme::mix(c.text, c.bg, 0.45) } else { c.text };
         let top = row_top(i);
         text(dc, t.label, rect(PAD, top, w - PAD - 56, top + ROW_H), face, 13, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         switch(cv, switch_rect(w, i), on, c);

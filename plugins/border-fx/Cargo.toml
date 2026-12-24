@@ -25,6 +25,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 # Direct2D paints the border into a premultiplied DIB for UpdateLayeredWindow (as common/src/dwrite does).
+windows-numerics = "0.3" # Vector2 / Matrix3x2 for DrawLine and SetTransform
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

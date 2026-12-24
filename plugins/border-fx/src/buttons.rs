@@ -6,15 +6,12 @@
 //! SetWindowPos calls, while the tracker is busy.
 
 use crate::capgeo::Geo;
-use crate::caption::{opaque, text};
 use crate::layer::{self, Layer};
-use crate::paint::{self, Box2};
-use crate::theme::{self, Colors};
+use crate::theme::Colors;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_SINGLELINE, DT_VCENTER, HDC};
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, IsZoomed, MA_NOACTIVATE, PostMessageW, SC_CLOSE, SC_MAXIMIZE,
@@ -23,24 +20,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const GLYPH_FACE: &str = "Segoe MDL2 Assets";
-const MINIMIZE: &str = "\u{E921}";
-const MAXIMIZE: &str = "\u{E922}";
-const RESTORE: &str = "\u{E923}";
-const CLOSE: &str = "\u{E8BB}";
 
 #[derive(Clone, Copy)]
-struct State {
-    owner: HWND,
-    geo: Geo,
-    focused: bool,
-    colors: Colors,
-    scale: f32,
-    zoomed: bool,
-    disabled: [bool; 3],
-    hot: Option<usize>,
-    pressed: bool,
-    tracking: bool,
+pub(crate) struct State {
+    pub(crate) owner: HWND,
+    pub(crate) geo: Geo,
+    pub(crate) focused: bool,
+    pub(crate) colors: Colors,
+    pub(crate) scale: f32,
+    pub(crate) zoomed: bool,
+    pub(crate) disabled: [bool; 3],
+    pub(crate) style: crate::config::ButtonStyle,
+    pub(crate) mac_color: crate::config::MacColor,
+    pub(crate) hot: Option<usize>,
+    pub(crate) pressed: bool,
+    pub(crate) tracking: bool,
 }
 
 thread_local! {
@@ -67,17 +61,18 @@ impl Buttons {
         Some(Buttons { layer })
     }
 
-    pub fn place(&mut self, owner: HWND, geo: Geo, focused: bool, colors: Colors, scale: f32) {
+    pub fn place(&mut self, owner: HWND, geo: Geo, focused: bool, colors: Colors, scale: f32, cap: crate::config::Caption) {
         let key = self.layer.hwnd as isize;
         let zoomed = unsafe { IsZoomed(owner) } != 0;
         let disabled = crate::chrome::disabled(owner);
+        let (style, mac_color) = (cap.button_style, cap.mac_color);
         let (s, changed) = STATES.with_borrow_mut(|m| {
             let old = m.get(&key).copied();
-            let mut s = old.unwrap_or(State { owner, geo, focused, colors, scale, zoomed, disabled, hot: None, pressed: false, tracking: false });
+            let mut s = old.unwrap_or(State { owner, geo, focused, colors, scale, zoomed, disabled, style, mac_color, hot: None, pressed: false, tracking: false });
             let looks_same = old.is_some_and(|o| {
-                o.geo.buttons.width() == geo.buttons.width() && o.geo.buttons.height() == geo.buttons.height() && o.focused == focused && o.colors == colors && o.zoomed == zoomed && o.disabled == disabled
+                o.geo.buttons.width() == geo.buttons.width() && o.geo.buttons.height() == geo.buttons.height() && o.focused == focused && o.colors == colors && o.zoomed == zoomed && o.disabled == disabled && o.style == style && o.mac_color == mac_color
             });
-            (s.owner, s.geo, s.focused, s.colors, s.scale, s.zoomed, s.disabled) = (owner, geo, focused, colors, scale, zoomed, disabled);
+            (s.owner, s.geo, s.focused, s.colors, s.scale, s.zoomed, s.disabled, s.style, s.mac_color) = (owner, geo, focused, colors, scale, zoomed, disabled, style, mac_color);
             m.insert(key, s);
             (s, !looks_same)
         });
@@ -102,66 +97,17 @@ impl Drop for Buttons {
 
 fn push(layer: &mut Layer, s: &State) {
     let s = *s;
-    layer.push(s.geo.buttons, |dc, px, w, h| paint_buttons(dc, px, w, h, &s));
+    layer.push(s.geo.buttons, |dc, px, w, h| crate::buttons_paint::paint(dc, px, w, h, &s));
 }
 
 /// Repaints from the window procedure (hover, press), at the place the tracker last put the layer.
 fn repaint(hwnd: HWND, s: &State) {
-    layer::push_to(hwnd, s.geo.buttons, |dc, px, w, h| paint_buttons(dc, px, w, h, s));
+    layer::push_to(hwnd, s.geo.buttons, |dc, px, w, h| crate::buttons_paint::paint(dc, px, w, h, s));
 }
 
-fn paint_buttons(dc: HDC, px: &mut [u32], w: i32, h: i32, s: &State) -> bool {
-    let c = s.colors;
-    let sc = |v: f32| v * s.scale;
-    let inset = sc(4.0).max(2.0);
-    let drawn = paint::draw(dc as _, w, h, |cv| {
-        cv.clear(0xFF00_0000 | c.bg);
-        for (i, slot) in s.slots().enumerate() {
-            let Some((x0, x1)) = slot else { continue };
-            let hot = s.hot == Some(i) && !s.disabled[i];
-            let fill = match (i, hot, s.pressed) {
-                (2, true, true) => Some(theme::CLOSE_PRESSED),
-                (2, true, false) => Some(theme::CLOSE_HOT),
-                (_, true, true) => Some(c.pressed),
-                (_, true, false) => Some(c.hover),
-                _ => None,
-            };
-            if let Some(f) = fill {
-                let pill = Box2 { l: x0 as f32 + inset, t: inset, r: x1 as f32 - inset, b: h as f32 - inset };
-                cv.fill_round(pill, sc(5.0), 0xFF00_0000 | f)?;
-            }
-        }
-        Some(())
-    });
-    if !drawn {
-        return false;
-    }
-    for (i, slot) in s.slots().enumerate() {
-        let Some((x0, x1)) = slot else { continue };
-        let glyph = match i {
-            0 => MINIMIZE,
-            1 if s.zoomed => RESTORE,
-            1 => MAXIMIZE,
-            _ => CLOSE,
-        };
-        let color = if s.disabled[i] {
-            theme::mix(c.bg, c.dim, 0.5)
-        } else if i == 2 && s.hot == Some(2) {
-            0xFFFFFF
-        } else if s.focused {
-            c.text
-        } else {
-            c.dim
-        };
-        let r = RECT { left: x0, top: 0, right: x1, bottom: h };
-        text(dc, glyph, r, GLYPH_FACE, sc(10.0).round() as i32, color, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-    opaque(px);
-    true
-}
 
 impl State {
-    fn slots(&self) -> impl Iterator<Item = Option<(i32, i32)>> + '_ {
+    pub(crate) fn slots(&self) -> impl Iterator<Item = Option<(i32, i32)>> + '_ {
         self.geo.slots.iter().copied()
     }
 }

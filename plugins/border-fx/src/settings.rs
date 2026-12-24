@@ -31,22 +31,37 @@ pub struct Settings {
     pub replace_titlebars: bool,
     pub dark_native: bool,
     pub skip_fullscreen: bool,
+    /// macOS traffic-light buttons instead of Windows glyph buttons.
+    pub mac_buttons: bool,
+    /// Keep the macOS dots coloured even when the window is not focused (off = colour only on hover).
+    pub mac_always_color: bool,
     pub width: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { enabled: true, follow_style: true, replace_titlebars: true, dark_native: true, skip_fullscreen: true, width: 2 }
+        Settings {
+            enabled: true,
+            follow_style: true,
+            replace_titlebars: true,
+            dark_native: true,
+            skip_fullscreen: true,
+            mac_buttons: false,
+            mac_always_color: true,
+            width: 2,
+        }
     }
 }
 
 /// The toggles shown in the settings window, in order. `enabled` is first and governs the rest.
-pub const TOGGLES: [Toggle; 5] = [
+pub const TOGGLES: [Toggle; 7] = [
     Toggle { key: "enabled", label: "Show borders", get: |s| s.enabled, set: |s, v| s.enabled = v },
     Toggle { key: "follow_style", label: "Match the WinRust style", get: |s| s.follow_style, set: |s, v| s.follow_style = v },
     Toggle { key: "replace_titlebars", label: "Replace title bars", get: |s| s.replace_titlebars, set: |s, v| s.replace_titlebars = v },
     Toggle { key: "dark_native", label: "Darken other title bars", get: |s| s.dark_native, set: |s, v| s.dark_native = v },
     Toggle { key: "skip_fullscreen", label: "Skip full-screen windows", get: |s| s.skip_fullscreen, set: |s, v| s.skip_fullscreen = v },
+    Toggle { key: "mac_buttons", label: "macOS-style buttons", get: |s| s.mac_buttons, set: |s, v| s.mac_buttons = v },
+    Toggle { key: "mac_always_color", label: "Always colour the dots", get: |s| s.mac_always_color, set: |s, v| s.mac_always_color = v },
 ];
 
 /// The lowest and highest border width (logical px) the slider offers.
@@ -87,10 +102,13 @@ impl Settings {
 
     /// Lays `self` over a [`Config`]: the toggles and width override the matching fields.
     pub fn apply_to(&self, cfg: &mut crate::config::Config) {
+        use crate::config::{ButtonStyle, MacColor};
         cfg.border.follow_style = self.follow_style;
         cfg.border.width = self.width as f32;
         cfg.caption.enabled = self.replace_titlebars;
         cfg.caption.dark_native = self.dark_native;
+        cfg.caption.button_style = if self.mac_buttons { ButtonStyle::Mac } else { ButtonStyle::Windows };
+        cfg.caption.mac_color = if self.mac_always_color { MacColor::Always } else { MacColor::OnHover };
         cfg.filters.skip_fullscreen = self.skip_fullscreen;
     }
 }

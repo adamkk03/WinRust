@@ -55,14 +55,22 @@ pub fn font(face: &str, px: i32, weight: i32) -> windows_sys::Win32::Graphics::G
     unsafe { CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, w.as_ptr()) } // DEFAULT_CHARSET, CLEARTYPE_QUALITY
 }
 
-/// Draws `text` with DirectWrite (common/src/dwrite) in `face` at `px`, colour 0xRRGGBB, into `r`.
-///
-/// Grayscale, premultiplied antialiasing: ClearType's subpixel AA leaves coloured fringes on a transparent layered
-/// surface (the alpha it writes is wrong for UpdateLayeredWindow), so text on our bars uses the grayscale path.
+/// Draws `text` with DirectWrite (common/src/dwrite) in `face` at `px`, colour 0xRRGGBB, into `r`, on a layered
+/// (premultiplied-alpha) surface: the caption and button bars, blended by UpdateLayeredWindow.
 pub fn text(dc: HDC, s: &str, r: RECT, face: &str, px: i32, rgb: u32, flags: u32) {
+    draw(dc, s, r, face, px, rgb, flags, true);
+}
+
+/// `text` for an opaque surface (the settings window, blitted straight to the window): ordinary ClearType, no
+/// premultiplied alpha. On an opaque blit the premultiplied path would darken antialiased edges and thin glyphs.
+pub fn text_opaque(dc: HDC, s: &str, r: RECT, face: &str, px: i32, rgb: u32, flags: u32) {
+    draw(dc, s, r, face, px, rgb, flags, false);
+}
+
+fn draw(dc: HDC, s: &str, r: RECT, face: &str, px: i32, rgb: u32, flags: u32, premultiplied: bool) {
     let f = font(face, px, 400);
     unsafe {
-        let _g = winrust_common::dwrite::premultiplied_scope(true);
+        let _g = winrust_common::dwrite::premultiplied_scope(premultiplied);
         let old = SelectObject(dc, f);
         winrust_common::dwrite::draw_text(dc, s, r, crate::theme::colorref_of(rgb), flags | DT_NOPREFIX);
         SelectObject(dc, old);
@@ -84,7 +92,8 @@ impl Caption {
     }
 
     /// Puts the title bar on `geo` in the current look.
-    pub fn place(&mut self, owner: HWND, geo: Geo, focused: bool, colors: Colors, scale: f32, text: &str, icon: HICON) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn place(&mut self, owner: HWND, geo: Geo, focused: bool, colors: Colors, scale: f32, cap: crate::config::Caption, text: &str, icon: HICON) {
         let r = geo.title();
         let want = Painted { w: r.width(), h: r.height(), text: text.to_string(), icon: icon as isize, focused, colors, scale: (scale * 100.0) as u32 };
         if self.painted.as_ref() != Some(&want) {
@@ -93,7 +102,7 @@ impl Caption {
         } else {
             self.title.move_to(r);
         }
-        self.buttons.place(owner, geo, focused, colors, scale);
+        self.buttons.place(owner, geo, focused, colors, scale, cap);
     }
 
     /// Stacks the title right above `below` and the buttons above the title; returns the top layer.

@@ -106,7 +106,7 @@ impl Tracker {
                     d.caption = Caption::new(hwnd);
                 }
                 if let Some(c) = d.caption.as_mut() {
-                    c.place(hwnd, g, focused, colors, scale, &chrome::title(hwnd), icon);
+                    c.place(hwnd, g, focused, colors, scale, cfg.caption, &chrome::title(hwnd), icon);
                 }
             }
             _ => d.caption = None,

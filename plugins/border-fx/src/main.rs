@@ -9,6 +9,7 @@
 extern crate winrust_common;
 
 mod buttons;
+mod buttons_paint;
 mod capgeo;
 mod caption;
 mod chrome;

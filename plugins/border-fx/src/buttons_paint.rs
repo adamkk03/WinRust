@@ -1,0 +1,137 @@
+//! Drawing the caption buttons: Windows 11 glyph style and macOS traffic-light style. Split from the buttons
+//! (which owns the window and its input) to keep each file under the ADR-0001 line ceiling.
+
+use crate::buttons::State;
+use crate::caption::text;
+use crate::paint::{self, Box2};
+use crate::theme;
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_SINGLELINE, DT_VCENTER, HDC};
+
+const GLYPH_FACE: &str = "Segoe MDL2 Assets";
+const MINIMIZE: &str = "\u{E921}";
+const MAXIMIZE: &str = "\u{E922}";
+const RESTORE: &str = "\u{E923}";
+const CLOSE: &str = "\u{E8BB}";
+
+/// Paints the whole button layer; false if Direct2D failed.
+pub fn paint(dc: HDC, px: &mut [u32], w: i32, h: i32, s: &State) -> bool {
+    let drawn = match s.style {
+        crate::config::ButtonStyle::Mac => paint::draw(dc as _, w, h, |cv| paint_mac(cv, w, h, s)),
+        crate::config::ButtonStyle::Windows => paint_windows(dc, w, h, s),
+    };
+    if !drawn {
+        return false;
+    }
+    crate::caption::opaque(px);
+    true
+}
+
+/// Windows 11 style: a glyph, with a rounded hover/press fill (red on close). Draws the fills, then the glyphs.
+fn paint_windows(dc: HDC, w: i32, h: i32, s: &State) -> bool {
+    let c = s.colors;
+    let sc = |v: f32| v * s.scale;
+    let inset = sc(4.0).max(2.0);
+    let drawn = paint::draw(dc as _, w, h, |cv| {
+        cv.clear(0xFF00_0000 | c.bg);
+        for (i, slot) in s.slots().enumerate() {
+            let Some((x0, x1)) = slot else { continue };
+            let hot = s.hot == Some(i) && !s.disabled[i];
+            let fill = match (i, hot, s.pressed) {
+                (2, true, true) => Some(theme::CLOSE_PRESSED),
+                (2, true, false) => Some(theme::CLOSE_HOT),
+                (_, true, true) => Some(c.pressed),
+                (_, true, false) => Some(c.hover),
+                _ => None,
+            };
+            if let Some(f) = fill {
+                let pill = Box2 { l: x0 as f32 + inset, t: inset, r: x1 as f32 - inset, b: h as f32 - inset };
+                cv.fill_round(pill, sc(5.0), 0xFF00_0000 | f)?;
+            }
+        }
+        Some(())
+    });
+    if !drawn {
+        return false;
+    }
+    for (i, slot) in s.slots().enumerate() {
+        let Some((x0, x1)) = slot else { continue };
+        let glyph = [MINIMIZE, if s.zoomed { RESTORE } else { MAXIMIZE }, CLOSE][i];
+        let color = if s.disabled[i] {
+            theme::mix(c.bg, c.dim, 0.5)
+        } else if i == 2 && s.hot == Some(2) {
+            0xFFFFFF
+        } else if s.focused {
+            c.text
+        } else {
+            c.dim
+        };
+        let r = RECT { left: x0, top: 0, right: x1, bottom: h };
+        text(dc, glyph, r, GLYPH_FACE, sc(10.0).round() as i32, color, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    true
+}
+
+/// macOS traffic-light colours (close, minimize, maximize), and their neutral grey.
+const MAC_DOTS: [u32; 3] = [0xFF5F57, 0xFEBC2E, 0x28C840];
+const MAC_GREY: u32 = 0x5A5A5E;
+const MAC_GLYPH: u32 = 0x4D0000; // the dark symbol shown inside a dot on hover
+
+/// macOS style: three coloured dots. On hover the whole group shows its symbols; a disabled dot is greyed.
+fn paint_mac(cv: &paint::Canvas, _w: i32, h: i32, s: &State) -> Option<()> {
+    use crate::config::MacColor;
+    let c = s.colors;
+    cv.clear(0xFF00_0000 | c.bg);
+    let group_hot = s.hot.is_some();
+    let coloured = match s.mac_color {
+        MacColor::Always => true,
+        MacColor::OnHover => group_hot,
+        MacColor::Never => false,
+    };
+    let d = (h as f32 * 0.42).min(14.0 * s.scale); // dot diameter
+    for (i, slot) in s.slots().enumerate() {
+        let Some((x0, x1)) = slot else { continue };
+        let cx = (x0 + x1) as f32 / 2.0;
+        let cy = h as f32 / 2.0;
+        let fill = if s.disabled[i] || !coloured { MAC_GREY } else { MAC_DOTS[i] };
+        let dot = Box2 { l: cx - d / 2.0, t: cy - d / 2.0, r: cx + d / 2.0, b: cy + d / 2.0 };
+        cv.fill_round(dot, d / 2.0, 0xFF00_0000 | fill)?;
+        // the symbol inside, only while the group is hovered and the button is enabled (as macOS does)
+        if group_hot && !s.disabled[i] {
+            let glyph = [MAC_MIN, MAC_MAX, MAC_CLOSE][i];
+            let r = RECT { left: x0, top: 0, right: x1, bottom: h };
+            let px = (d * 0.7).round() as i32;
+            // text() is on a layered surface; draw straight here via the shared helper
+            mac_glyph(cv, r, glyph, px, 0xFF00_0000 | MAC_GLYPH);
+        }
+    }
+    Some(())
+}
+
+/// Draws a small centred mark inside a traffic-light dot (close =×, min =−, max =+). Simple strokes, not a font, so
+/// it stays crisp at any dot size and needs no glyph font.
+fn mac_glyph(cv: &paint::Canvas, r: RECT, kind: u8, px: i32, argb: u32) {
+    let cx = (r.left + r.right) as f32 / 2.0;
+    let cy = (r.top + r.bottom) as f32 / 2.0;
+    let e = px as f32 / 2.0;
+    let wdt = (px as f32 / 6.0).max(1.0);
+    let e = e * 0.8; // the marks sit a little inside the dot
+    match kind {
+        MAC_CLOSE => {
+            let _ = cv.bar(cx - e, cy - e, cx + e, cy + e, wdt, argb);
+            let _ = cv.bar(cx - e, cy + e, cx + e, cy - e, wdt, argb);
+        }
+        MAC_MIN => {
+            let _ = cv.bar(cx - e, cy, cx + e, cy, wdt, argb);
+        }
+        MAC_MAX => {
+            let _ = cv.bar(cx - e, cy, cx + e, cy, wdt, argb);
+            let _ = cv.bar(cx, cy - e, cx, cy + e, wdt, argb);
+        }
+        _ => {}
+    }
+}
+
+const MAC_CLOSE: u8 = 0;
+const MAC_MIN: u8 = 1;
+const MAC_MAX: u8 = 2;

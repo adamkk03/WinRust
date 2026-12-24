@@ -88,6 +88,30 @@ impl Canvas<'_> {
         Some(())
     }
 
+    /// A thin rounded bar between (x0,y0) and (x1,y1), `width` px thick (axis-aligned or 45°). Used for the small
+    /// marks inside the macOS dots, so no separate line primitive (and its Vector2 dependency) is needed.
+    pub fn bar(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, argb: u32) -> Option<()> {
+        let brush = self.brush(argb)?;
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        let angle = dy.atan2(dx);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F { left: -len / 2.0, top: -width / 2.0, right: len / 2.0, bottom: width / 2.0 },
+            radiusX: width / 2.0,
+            radiusY: width / 2.0,
+        };
+        let (c, s) = (angle.cos(), angle.sin());
+        let rot = windows_numerics::Matrix3x2 { M11: c, M12: s, M21: -s, M22: c, M31: cx, M32: cy };
+        let id = windows_numerics::Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 };
+        unsafe {
+            self.e.rt.SetTransform(&rot);
+            self.e.rt.FillRoundedRectangle(&rr, &brush);
+            self.e.rt.SetTransform(&id);
+        }
+        Some(())
+    }
+
     /// The border ring of a `w` x `h` layer: the outer rounded rectangle minus the inner one.
     pub fn ring(&self, w: f32, h: f32, l: &Look) -> Option<()> {
         let f = &self.e.factory;
