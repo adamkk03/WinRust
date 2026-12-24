@@ -60,29 +60,38 @@ pub fn hit(w: i32, x: i32, y: i32) -> Option<Row> {
     None
 }
 
-/// Draws the whole settings body. `dc` is for the text (DirectWrite), `cv` for the shapes.
-pub fn draw(cv: &Canvas, dc: windows_sys::Win32::Graphics::Gdi::HDC, w: i32, s: &Settings, c: &Colors) {
+/// The shapes of the settings body (switch tracks, knobs, stepper pills), in one Direct2D pass.
+pub fn draw_shapes(cv: &Canvas, w: i32, s: &Settings, c: &Colors) {
+    for (i, t) in TOGGLES.iter().enumerate() {
+        switch(cv, switch_rect(w, i), t.read(s), c);
+    }
+    let (minus, plus) = width_buttons(w);
+    for b in [minus, plus] {
+        let bx = Box2 { l: b.0 as f32, t: b.1 as f32, r: b.2 as f32, b: b.3 as f32 };
+        let _ = cv.fill_round(bx, 5.0, 0xFF00_0000 | c.hover);
+    }
+}
+
+/// The text of the settings body (DirectWrite), drawn AFTER [`draw_shapes`]'s Direct2D pass has ended.
+pub fn draw_text(dc: windows_sys::Win32::Graphics::Gdi::HDC, w: i32, s: &Settings, c: &Colors) {
     let face = winrust_common::style::ui_face();
     let rect = |l: i32, t: i32, r: i32, b: i32| RECT { left: l, top: t, right: r, bottom: b };
     text(dc, "WinRust BorderFX", rect(PAD, 10, w - PAD, 36), face, 15, c.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     for (i, t) in TOGGLES.iter().enumerate() {
-        let on = t.read(s);
         let dim = !s.enabled && i != 0; // while off, the rest look disabled
         let label = if dim { crate::theme::mix(c.text, c.bg, 0.45) } else { c.text };
         let top = row_top(i);
         text(dc, t.label, rect(PAD, top, w - PAD - 56, top + ROW_H), face, 13, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        switch(cv, switch_rect(w, i), on, c);
     }
 
-    // width stepper
     let top = row_top(TOGGLES.len());
     text(dc, "Border width", rect(PAD, top, w - 120, top + ROW_H), face, 13, c.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     let (minus, plus) = width_buttons(w);
-    stepper(cv, dc, minus, "\u{2212}", c, face);
+    text(dc, "\u{2212}", rect(minus.0, minus.1, minus.2, minus.3), face, 13, c.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    text(dc, "+", rect(plus.0, plus.1, plus.2, plus.3), face, 13, c.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     let mid = rect((minus.2 + plus.0) / 2 - 12, top, (minus.2 + plus.0) / 2 + 12, top + ROW_H);
     text(dc, &s.width.to_string(), mid, face, 13, c.text, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    stepper(cv, dc, plus, "+", c, face);
 }
 
 fn switch(cv: &Canvas, r: (i32, i32, i32, i32), on: bool, c: &Colors) {
@@ -95,13 +104,6 @@ fn switch(cv: &Canvas, r: (i32, i32, i32, i32), on: bool, c: &Colors) {
     let cy = (r.1 + r.3) as f32 / 2.0;
     let kb = Box2 { l: cx - knob, t: cy - knob, r: cx + knob, b: cy + knob };
     let _ = cv.fill_round(kb, knob, 0xFFFF_FFFF);
-}
-
-fn stepper(cv: &Canvas, dc: windows_sys::Win32::Graphics::Gdi::HDC, r: (i32, i32, i32, i32), glyph: &str, c: &Colors, face: &str) {
-    let b = Box2 { l: r.0 as f32, t: r.1 as f32, r: r.2 as f32, b: r.3 as f32 };
-    let _ = cv.fill_round(b, 5.0, 0xFF00_0000 | c.hover);
-    let rect = RECT { left: r.0, top: r.1, right: r.2, bottom: r.3 };
-    text(dc, glyph, rect, face, 13, c.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
 #[cfg(test)]

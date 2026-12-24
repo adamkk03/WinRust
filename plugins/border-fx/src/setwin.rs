@@ -141,11 +141,17 @@ fn apply_hit(s: &mut Settings, hit: Row) {
 
 fn draw(dc: windows_sys::Win32::Graphics::Gdi::HDC, w: i32, h: i32, s: &Settings) -> bool {
     let c = theme::current();
-    paint::draw(dc as _, w, h, |cv| {
+    // Shapes first, in one Direct2D pass. The DirectWrite text (common::dwrite) runs its OWN BindDC/BeginDraw/EndDraw
+    // on the same DC, so it must come AFTER this pass ends -- nesting it inside loses the text.
+    let ok = paint::draw(dc as _, w, h, |cv| {
         cv.clear(0xFF00_0000 | c.bg);
-        rowgeo::draw(cv, dc, w, s, &c);
+        rowgeo::draw_shapes(cv, w, s, &c);
         Some(())
-    })
+    });
+    if ok {
+        rowgeo::draw_text(dc, w, s, &c);
+    }
+    ok
 }
 
 /// Closes the settings window if it is open (called on exit).
