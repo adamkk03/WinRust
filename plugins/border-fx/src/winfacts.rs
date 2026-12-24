@@ -1,28 +1,54 @@
-//! Reading the raw Win32 facts of a live window into the pure [`WindowFacts`] the tracker rule uses,
-//! and resolving the owning process image name for the exe allow/deny filters.
+//! Reading the raw Win32 facts of a live window into the pure [`WindowFacts`] the rule uses, the owning process
+//! image name for the exe allow/deny filters, and the window's DPI.
 
 use crate::geometry::is_fullscreen;
-use crate::tracker::WindowFacts;
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::Foundation::CloseHandle;
+use crate::rule::{WindowFacts, is_shell_class};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE,
-    GW_OWNER,
+    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
 };
 
 /// Reads the window-list facts of `hwnd` straight from Win32.
 pub fn read(hwnd: HWND) -> WindowFacts {
     unsafe {
-        let has_title = GetWindowTextLengthW(hwnd) > 0;
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let owned = !GetWindow(hwnd, GW_OWNER).is_null();
-        let visible = IsWindowVisible(hwnd) != 0;
-        WindowFacts { has_title, ex_style, style, owned, visible, fullscreen: is_fullscreen(hwnd) }
+        let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && !cloaked(hwnd);
+        WindowFacts {
+            has_title: GetWindowTextLengthW(hwnd) > 0,
+            ex_style: GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
+            style: GetWindowLongW(hwnd, GWL_STYLE) as u32,
+            owned: !GetWindow(hwnd, GW_OWNER).is_null(),
+            visible,
+            maximized: IsZoomed(hwnd) != 0,
+            fullscreen: visible && is_fullscreen(hwnd),
+            shell: is_shell_class(&class(hwnd)),
+        }
     }
+}
+
+/// Hidden by DWM though "visible": on another virtual desktop, or a Store app that is not running.
+fn cloaked(hwnd: HWND) -> bool {
+    let mut v: u32 = 0;
+    let hr = unsafe {
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, &mut v as *mut u32 as *mut core::ffi::c_void, 4)
+    };
+    hr == 0 && v != 0
+}
+
+fn class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// The DPI of the monitor the window is on (0 if Windows will not say; the look takes that as 96).
+pub fn dpi(hwnd: HWND) -> u32 {
+    unsafe { GetDpiForWindow(hwnd) }
 }
 
 /// The lower-cased exe file name (e.g. `chrome.exe`) of the process that owns `hwnd`, or `""`.
@@ -49,7 +75,7 @@ pub fn exe_name(hwnd: HWND) -> String {
     }
 }
 
-/// Whether `hwnd` belongs to our own process (so we never border our own overlays).
+/// Whether `hwnd` belongs to our own process (so we never border our own overlays or the tray window).
 pub fn is_own_process(hwnd: HWND) -> bool {
     unsafe {
         let mut pid: u32 = 0;

@@ -75,8 +75,8 @@ pub struct Border {
 
 impl Default for Border {
     fn default() -> Self {
-        // "Win11" preset: a subtle 8 px rounded accent border.
-        Border { effect: Effect::Solid, radius: 8.0, width: 2.0, active: 0x7C5CFF, inactive: 0x3A3A44, blur: 14.0, strength: 0.8 }
+        // "Win11" preset: a subtle 8 px rounded border, a calm blue on the focused window, dark grey on the rest.
+        Border { effect: Effect::Solid, radius: 8.0, width: 2.0, active: 0x5B8DEF, inactive: 0x3A3A44, blur: 14.0, strength: 0.8 }
     }
 }
 

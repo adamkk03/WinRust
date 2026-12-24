@@ -1,147 +1,98 @@
-//! Decides which top-level windows get a border, using the shell's own window-list rule
-//! (`winrust_common::window_list`) plus BorderFX's filters. Pure logic, no Win32 calls, so it
-//! is unit-tested; `main`/`hook` feed it the raw window attributes.
+//! Owns the live HWND -> overlay map and keeps each overlay on its window's visible frame, in the focused or the
+//! background colour.
+//!
+//! All methods run on the single UI thread (the win-event hook and the message loop share it), so no locking is needed.
+//! The owning exe of a window is looked up once and cached: a window being dragged fires many location events, and
+//! opening its process on each one would be the slowest part of a move.
 
 use crate::config::Config;
-use winrust_common::window_list;
+use crate::overlay::Overlay;
+use crate::{geometry, look, rule, winfacts};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use windows_sys::Win32::Foundation::HWND;
 
-/// The raw per-window facts the hook reads once, then hands here.
-#[derive(Clone, Copy, Debug)]
-pub struct WindowFacts {
-    /// `GetWindowTextLengthW(h) > 0`.
-    pub has_title: bool,
-    /// `GWL_EXSTYLE`.
-    pub ex_style: u32,
-    /// `GWL_STYLE`.
-    pub style: u32,
-    /// Owned by another window (`GetWindow(h, GW_OWNER) != 0`).
-    pub owned: bool,
-    /// Visible (`IsWindowVisible`) and not minimized/cloaked.
-    pub visible: bool,
-    /// Covers its whole monitor (a game or full-screen video).
-    pub fullscreen: bool,
-}
-
-/// Whether this window should get a BorderFX overlay.
-///
-/// `exe_lower` is the owning process image name, already lower-cased, for the exe allow/deny filters.
-pub fn should_border(f: &WindowFacts, exe_lower: &str, cfg: &Config) -> bool {
-    if !f.visible {
-        return false;
-    }
-    if cfg.filters.skip_fullscreen && f.fullscreen {
-        return false;
-    }
-    if !cfg.exe_allowed(exe_lower) {
-        return false;
-    }
-    // Same rule the taskbar / Alt+Tab / Win+D use, so we border exactly the real app windows.
-    window_list::listed(f.has_title, f.ex_style, f.style)
-        && window_list::app_style(f.ex_style)
-        && window_list::owner_allows(f.owned, f.ex_style)
-}
-
-/// Owns the live HWND -> overlay map and keeps each overlay on its window's visible frame.
-///
-/// All methods run on the single UI thread (the win-event hook and the message loop share it),
-/// so no locking is needed. The map doubles as a simple pool: overlays are dropped only when
-/// their window goes away.
 pub struct Tracker {
-    cfg: crate::config::Config,
-    overlays: std::collections::HashMap<isize, crate::overlay::Overlay>,
+    cfg: Config,
+    win11: bool,
+    /// The foreground window: its border has the focused colour.
+    foreground: isize,
+    overlays: HashMap<isize, Overlay>,
+    /// Lower-cased exe name per window, for the exe filters.
+    exes: HashMap<isize, String>,
 }
 
 impl Tracker {
-    pub fn new(cfg: crate::config::Config) -> Tracker {
-        Tracker { cfg, overlays: std::collections::HashMap::new() }
+    pub fn new(cfg: Config) -> Tracker {
+        let foreground = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize;
+        Tracker { cfg, win11: winrust_common::win11(), foreground, overlays: HashMap::new(), exes: HashMap::new() }
     }
 
-    /// Re-evaluates one window: create/move/show its overlay, or hide/drop it if it no longer qualifies.
-    pub fn update(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) {
+    /// Re-evaluates one window: paints, moves and stacks its overlay, or drops it if the window no longer qualifies.
+    pub fn update(&mut self, hwnd: HWND) {
         let key = hwnd as isize;
-        if hwnd.is_null() || crate::winfacts::is_own_process(hwnd) {
+        if hwnd.is_null() || winfacts::is_own_process(hwnd) {
             self.overlays.remove(&key);
             return;
         }
-        let facts = crate::winfacts::read(hwnd);
-        let exe = crate::winfacts::exe_name(hwnd);
-        if !should_border(&facts, &exe, &self.cfg) {
+        let facts = winfacts::read(hwnd);
+        if !rule::shell_window(&facts, &self.cfg) {
             self.overlays.remove(&key);
             return;
         }
-        let Some(frame) = crate::geometry::visible_frame(hwnd) else {
+        let exe = self.exes.entry(key).or_insert_with(|| winfacts::exe_name(hwnd));
+        if !self.cfg.exe_allowed(exe) {
+            self.overlays.remove(&key);
+            return;
+        }
+        let Some(frame) = geometry::visible_frame(hwnd) else {
             self.overlays.remove(&key);
             return;
         };
-        let entry = self.overlays.entry(key);
-        match entry {
-            std::collections::hash_map::Entry::Occupied(mut o) => o.get_mut().place(frame),
-            std::collections::hash_map::Entry::Vacant(v) => {
-                if let Some(mut ov) = crate::overlay::Overlay::new() {
-                    ov.place(frame);
+        let look = look::look(&self.cfg.border, winfacts::dpi(hwnd), self.win11, key == self.foreground);
+        match self.overlays.entry(key) {
+            Entry::Occupied(mut o) => o.get_mut().place(hwnd, frame, look),
+            Entry::Vacant(v) => {
+                if let Some(mut ov) = Overlay::new() {
+                    ov.place(hwnd, frame, look);
                     v.insert(ov);
                 }
             }
         }
     }
 
-    /// Drops the overlay for a window that was destroyed.
-    pub fn remove(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) {
+    /// A new foreground window: it and the one before it repaint in their new colour, every other overlay keeps
+    /// its pixels and is only re-stacked.
+    pub fn focus(&mut self, hwnd: HWND) {
+        self.foreground = hwnd as isize;
+        let keys: Vec<isize> = self.overlays.keys().copied().collect();
+        for k in keys {
+            self.update(k as HWND);
+        }
+        self.update(hwnd);
+    }
+
+    /// The z-order changed somewhere: put every overlay back right above its window.
+    pub fn restack_all(&self) {
+        for (&k, ov) in &self.overlays {
+            ov.restack(k as HWND);
+        }
+    }
+
+    /// Hides the border of a window that was hidden, minimized or cloaked; it comes back on the next event.
+    pub fn hide(&mut self, hwnd: HWND) {
         self.overlays.remove(&(hwnd as isize));
+    }
+
+    /// Forgets a destroyed window (its handle may be reused by a new one).
+    pub fn remove(&mut self, hwnd: HWND) {
+        self.overlays.remove(&(hwnd as isize));
+        self.exes.remove(&(hwnd as isize));
     }
 
     /// How many overlays are currently shown (diagnostics; surfaced in a tray/log in a later milestone).
     #[allow(dead_code)]
     pub fn tracked_count(&self) -> usize {
         self.overlays.values().filter(|o| o.is_visible()).count()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const WS_EX_APPWINDOW: u32 = 0x0004_0000;
-
-    fn app_window() -> WindowFacts {
-        WindowFacts { has_title: true, ex_style: 0, style: 0, owned: false, visible: true, fullscreen: false }
-    }
-
-    #[test]
-    fn a_normal_titled_app_window_gets_a_border() {
-        assert!(should_border(&app_window(), "notepad.exe", &Config::default()));
-    }
-
-    #[test]
-    fn invisible_windows_get_nothing() {
-        let mut f = app_window();
-        f.visible = false;
-        assert!(!should_border(&f, "notepad.exe", &Config::default()));
-    }
-
-    #[test]
-    fn fullscreen_is_skipped_by_default_but_can_be_allowed() {
-        let mut f = app_window();
-        f.fullscreen = true;
-        assert!(!should_border(&f, "game.exe", &Config::default()));
-
-        let mut cfg = Config::default();
-        cfg.filters.skip_fullscreen = false;
-        assert!(should_border(&f, "game.exe", &cfg));
-    }
-
-    #[test]
-    fn denied_exe_never_gets_a_border() {
-        assert!(!should_border(&app_window(), "valorant.exe", &Config::default()));
-    }
-
-    #[test]
-    fn owned_dialog_without_appwindow_is_skipped() {
-        let mut f = app_window();
-        f.owned = true; // a dialog owned by its parent, no WS_EX_APPWINDOW
-        assert!(!should_border(&f, "notepad.exe", &Config::default()));
-
-        f.ex_style = WS_EX_APPWINDOW; // unless it explicitly asks for a taskbar button
-        assert!(should_border(&f, "notepad.exe", &Config::default()));
     }
 }
