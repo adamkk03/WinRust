@@ -90,6 +90,8 @@ impl Tracker {
         self.overlays.remove(&(hwnd as isize));
     }
 
+    /// How many overlays are currently shown (diagnostics; surfaced in a tray/log in a later milestone).
+    #[allow(dead_code)]
     pub fn tracked_count(&self) -> usize {
         self.overlays.values().filter(|o| o.is_visible()).count()
     }

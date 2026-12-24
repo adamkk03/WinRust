@@ -18,7 +18,7 @@ mod overlay;
 mod tracker;
 mod winfacts;
 
-use windows_sys::Win32::Foundation::{BOOL, GetLastError, HWND, LPARAM, TRUE};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -42,9 +42,9 @@ fn claim_single_instance() -> bool {
 
 /// `EnumWindows` callback: hand every top-level window to the tracker once at startup, so windows
 /// already open when border-fx launches get a border immediately (not only on their next event).
-extern "system" fn seed(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+extern "system" fn seed(hwnd: HWND, _lparam: LPARAM) -> i32 {
     hook::seed_window(hwnd);
-    TRUE
+    1 // TRUE: keep enumerating
 }
 
 fn main() {
