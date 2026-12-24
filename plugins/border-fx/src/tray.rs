@@ -9,7 +9,7 @@ use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GetCursorPos,
+    AppendMenuW, CreatePopupMenu, MF_SEPARATOR, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GetCursorPos,
     IDI_APPLICATION, LoadIconW, MF_STRING, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CONTEXTMENU,
     WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -17,7 +17,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const WM_TRAY: u32 = WM_APP + 1;
 const ICON_ID: u32 = 1;
-const CMD_EXIT: usize = 1;
+const CMD_SETTINGS: usize = 1;
+const CMD_EXIT: usize = 2;
 const TIP: &str = "WinRust BorderFX";
 
 thread_local! {
@@ -101,9 +102,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -
 }
 
 fn menu(hwnd: HWND) {
+    let settings = wide(t!("Настройки", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Ajustes", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", uk: "Налаштування"));
     let exit = wide(t!("Выход", "Exit", ja: "終了", pt: "Sair", zh: "退出", es: "Salir", de: "Beenden", fr: "Quitter", tr: "Çıkış", tw: "結束", uk: "Вихід"));
     unsafe {
         let m = CreatePopupMenu();
+        AppendMenuW(m, MF_STRING, CMD_SETTINGS, settings.as_ptr());
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
         AppendMenuW(m, MF_STRING, CMD_EXIT, exit.as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -112,8 +116,10 @@ fn menu(hwnd: HWND) {
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, null());
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(m);
-        if cmd as usize == CMD_EXIT {
-            PostQuitMessage(0);
+        match cmd as usize {
+            CMD_SETTINGS => crate::setwin::open(),
+            CMD_EXIT => PostQuitMessage(0),
+            _ => {}
         }
     }
 }

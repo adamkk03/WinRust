@@ -56,9 +56,13 @@ pub fn font(face: &str, px: i32, weight: i32) -> windows_sys::Win32::Graphics::G
 }
 
 /// Draws `text` with DirectWrite (common/src/dwrite) in `face` at `px`, colour 0xRRGGBB, into `r`.
+///
+/// Grayscale, premultiplied antialiasing: ClearType's subpixel AA leaves coloured fringes on a transparent layered
+/// surface (the alpha it writes is wrong for UpdateLayeredWindow), so text on our bars uses the grayscale path.
 pub fn text(dc: HDC, s: &str, r: RECT, face: &str, px: i32, rgb: u32, flags: u32) {
     let f = font(face, px, 400);
     unsafe {
+        let _g = winrust_common::dwrite::premultiplied_scope(true);
         let old = SelectObject(dc, f);
         winrust_common::dwrite::draw_text(dc, s, r, crate::theme::colorref_of(rgb), flags | DT_NOPREFIX);
         SelectObject(dc, old);

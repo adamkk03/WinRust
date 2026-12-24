@@ -74,10 +74,10 @@ impl Tracker {
         let (cfg, win11) = (&self.cfg, self.win11);
         let d = self.decors.entry(key).or_default();
 
-        // the ring, in the style's accent (focused) or line colour
+        // the ring, in the style's background colour (exactly the title-bar background), focused or not
         let mut border = cfg.border;
         if border.follow_style {
-            (border.active, border.inactive) = (colors.accent, colors.line);
+            (border.active, border.inactive) = (colors.bg, colors.bg);
         }
         if rule::ring(&facts) {
             if d.border.is_none() {

@@ -77,13 +77,14 @@ pub struct Border {
 
 impl Default for Border {
     fn default() -> Self {
-        // "Win11" preset: a subtle 8 px rounded border in the WinRust style's accent (focused) and line colour (the rest).
+        // A subtle 8 px rounded border in the WinRust style's background colour (exactly the title-bar background),
+        // the same whether the window is focused or not.
         Border {
             effect: Effect::Solid,
             radius: 8.0,
             width: 2.0,
-            active: 0x5B8DEF,
-            inactive: 0x2E2E32,
+            active: 0x161618,
+            inactive: 0x161618,
             blur: 14.0,
             strength: 0.8,
             follow_style: true,
@@ -135,6 +136,13 @@ pub struct Config {
 }
 
 impl Config {
+    /// The default config with the saved [`Settings`] laid over it.
+    pub fn load() -> Config {
+        let mut cfg = Config::default();
+        crate::store::load().apply_to(&mut cfg);
+        cfg
+    }
+
     /// Whether an app with this (already lower-cased) exe name is allowed a border by the exe filters.
     pub fn exe_allowed(&self, exe_lower: &str) -> bool {
         if self.filters.deny_exe.iter().any(|d| d == exe_lower) {

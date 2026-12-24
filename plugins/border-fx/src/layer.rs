@@ -5,8 +5,9 @@ use crate::geometry::Rect;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GdiFlush, HDC, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, BitBlt,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, GdiFlush, GetDC, HDC,
+    PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -52,6 +53,40 @@ impl Layer {
             self.rect = r;
         }
         ok
+    }
+}
+
+/// Paints a normal (non-layered) window's WM_PAINT: `paint` draws into an off-screen 32-bit DIB, which is then blitted
+/// to the window. Used by the settings window.
+pub fn paint_window(hwnd: HWND, w: i32, h: i32, paint: impl FnOnce(HDC, &mut [u32], i32, i32) -> bool) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    unsafe {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let wdc = BeginPaint(hwnd, &mut ps);
+        let dc = CreateCompatibleDC(wdc);
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        let mut bits = null_mut();
+        let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if !bmp.is_null() && !bits.is_null() {
+            let old = SelectObject(dc, bmp);
+            let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+            if paint(dc, px, w, h) {
+                GdiFlush();
+                BitBlt(wdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+            }
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+        }
+        DeleteDC(dc);
+        EndPaint(hwnd, &ps);
     }
 }
 

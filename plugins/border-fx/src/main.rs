@@ -20,7 +20,11 @@ mod look;
 mod native;
 mod overlay;
 mod paint;
+mod rowgeo;
 mod rule;
+mod settings;
+mod setwin;
+mod store;
 mod theme;
 mod tracker;
 mod tray;
@@ -59,7 +63,7 @@ fn main() {
     let _tray = tray::Tray::create();
     // Load the look + filters; the TOML file arrives in M4, until then the Win11 preset. `--no-caption` keeps the apps'
     // own title bars (only switched to the WinRust look by Windows itself).
-    let mut cfg = config::Config::default();
+    let mut cfg = config::Config::load();
     if std::env::args().any(|a| a == "--no-caption") {
         cfg.caption.enabled = false;
     }
@@ -73,4 +77,5 @@ fn main() {
             DispatchMessageW(&msg);
         }
     }
+    setwin::close();
 }
