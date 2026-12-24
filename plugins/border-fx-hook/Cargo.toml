@@ -1,0 +1,37 @@
+[package]
+name = "border-fx-hook"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+# A cdylib loaded INTO other apps (the optional M3.8 injection path). Separate from border-fx so a PR can leave the
+# whole injection feature out: nothing here is built unless this member is included and border-fx is built with
+# `--features inject`. It only subclasses the host's window and forwards the frame rect to border-fx by WM_COPYDATA;
+# it never draws, never loads Direct2D, and catches every panic at the FFI boundary so it can never take the host down.
+[lib]
+name = "border_fx_hook"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+] }
+
+# A standalone project (excluded from the workspace): a DLL loaded into other apps must UNWIND panics so the FFI
+# `catch_unwind` guards actually catch them -- under the workspace's panic = "abort" a panic would kill the host app.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+[lints.clippy]
+not_unsafe_ptr_arg_deref = "allow"
+missing_transmute_annotations = "allow"
+upper_case_acronyms = "allow"

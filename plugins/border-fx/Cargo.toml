@@ -8,6 +8,12 @@ license = "MIT OR Apache-2.0"
 name = "border-fx"
 path = "src/main.rs"
 
+[features]
+# Optional per-app DLL injection for in-frame resize glue (M3.8). OFF by default so a PR can ship border-fx with no
+# injection code compiled in at all. Everything under `src/inject/` and the `Config::inject` policy is gated on this.
+default = []
+inject = []
+
 [dependencies]
 winrust-common = { path = "../../common", features = ["dwrite"] } # style palette + DirectWrite title text
 # Transparent click-through overlays, window enumeration, win-event hooks, DWM frame bounds, the tray icon.

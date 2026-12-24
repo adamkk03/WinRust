@@ -206,7 +206,8 @@ impl Default for Filters {
 /// Opt-in per-app DLL injection for perfect resize glue (M3.8). OFF by default and never applied to anti-cheat/games
 /// (`Filters::deny_exe`) or protected/system processes (`inject::protected`). See `project/planning/INJECTION.md`.
 /// Off by default: `enabled` is false, both lists empty (the derived `Default`), so nothing is ever injected until the
-/// user turns it on and names an app.
+/// user turns it on and names an app. Only present under the optional `inject` feature.
+#[cfg(feature = "inject")]
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Inject {
     /// Master switch for injection. When false, no process is ever injected (the default, the overlay-only behaviour).
@@ -224,6 +225,8 @@ pub struct Config {
     pub border: Border,
     pub caption: Caption,
     pub filters: Filters,
+    /// The injection policy; only compiled in under the optional `inject` feature.
+    #[cfg(feature = "inject")]
     pub inject: Inject,
 }
 
@@ -234,6 +237,7 @@ impl Default for Config {
             border: Border::default(),
             caption: Caption::default(),
             filters: Filters::default(),
+            #[cfg(feature = "inject")]
             inject: Inject::default(),
         }
     }
@@ -262,6 +266,7 @@ impl Config {
     /// elevation/UIPI and open-rights checks that need the live process.
     ///
     /// Consumed by the injector in M3.8.3; unit-tested already, so allowed to be unused until the injector lands.
+    #[cfg(feature = "inject")]
     #[allow(dead_code)]
     pub fn should_inject(&self, exe_lower: &str) -> bool {
         if !self.inject.enabled || crate::inject::protected::is_protected_exe(exe_lower) {
@@ -313,6 +318,7 @@ mod tests {
         assert!(!c.exe_allowed("notepad.exe"));
     }
 
+    #[cfg(feature = "inject")]
     #[test]
     fn injection_is_off_by_default() {
         let c = Config::default();
@@ -320,6 +326,7 @@ mod tests {
         assert!(!c.should_inject("notepad.exe"), "nothing is injected while disabled");
     }
 
+    #[cfg(feature = "inject")]
     #[test]
     fn injection_needs_an_explicit_allow_or_test_exe() {
         let mut c = Config::default();
@@ -330,6 +337,7 @@ mod tests {
         assert!(!c.should_inject("chrome.exe"));
     }
 
+    #[cfg(feature = "inject")]
     #[test]
     fn test_exe_narrows_to_exactly_one_app() {
         let mut c = Config::default();
@@ -340,6 +348,7 @@ mod tests {
         assert!(!c.should_inject("chrome.exe"), "test_exe overrides the allow list");
     }
 
+    #[cfg(feature = "inject")]
     #[test]
     fn deny_list_and_protected_win_over_any_injection_request() {
         let mut c = Config::default();

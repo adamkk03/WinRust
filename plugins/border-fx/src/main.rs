@@ -17,6 +17,7 @@ mod config;
 mod engine;
 mod geometry;
 mod hook;
+#[cfg(feature = "inject")]
 mod inject;
 mod layer;
 mod look;
