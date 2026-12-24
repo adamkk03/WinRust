@@ -30,11 +30,79 @@ pub fn register(name: &[u16], proc: WNDPROC) {
     }
 }
 
+/// A reusable off-screen 32-bit top-down DIB and its memory DC. Grown (never shrunk) so a fast resize reuses one
+/// allocation instead of creating and freeing a window-sized bitmap on every event -- the main per-resize cost.
+struct Backbuffer {
+    dc: HDC,
+    bmp: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+    bits: *mut u32,
+    cap_w: i32,
+    cap_h: i32,
+}
+
+impl Backbuffer {
+    fn new() -> Backbuffer {
+        Backbuffer { dc: null_mut(), bmp: null_mut(), bits: null_mut(), cap_w: 0, cap_h: 0 }
+    }
+
+    /// Ensures the DIB is EXACTLY `w` x `h`. UpdateLayeredWindow reads the surface at the window's size, so the DIB
+    /// width must equal `w` (a wider buffer would shear the image). We reuse the memory DC across sizes (cheap) and
+    /// recreate only the bitmap when the size changes.
+    fn ensure(&mut self, w: i32, h: i32) -> bool {
+        if w == self.cap_w && h == self.cap_h && !self.bmp.is_null() {
+            return true;
+        }
+        let (nw, nh) = (w, h);
+        unsafe {
+            if self.dc.is_null() {
+                let screen = GetDC(null_mut());
+                self.dc = CreateCompatibleDC(screen);
+                ReleaseDC(null_mut(), screen);
+            }
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = nw;
+            bi.bmiHeader.biHeight = -nh;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            let mut bits = null_mut();
+            let bmp = CreateDIBSection(self.dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                return false;
+            }
+            SelectObject(self.dc, bmp);
+            if !self.bmp.is_null() {
+                DeleteObject(self.bmp);
+            }
+            self.bmp = bmp;
+            self.bits = bits as *mut u32;
+            self.cap_w = nw;
+            self.cap_h = nh;
+        }
+        true
+    }
+}
+
+impl Drop for Backbuffer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.bmp.is_null() {
+                DeleteObject(self.bmp);
+            }
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+            }
+        }
+    }
+}
+
 pub struct Layer {
     pub hwnd: HWND,
     /// Where the layer is now, screen px.
     pub rect: Rect,
     pub visible: bool,
+    buf: Backbuffer,
 }
 
 impl Layer {
@@ -43,12 +111,30 @@ impl Layer {
         let hwnd = unsafe {
             CreateWindowExW(WS_EX_LAYERED | ex, class.as_ptr(), null(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), GetModuleHandleW(null()), null())
         };
-        (!hwnd.is_null()).then_some(Layer { hwnd, rect: Rect::default(), visible: false })
+        (!hwnd.is_null()).then_some(Layer { hwnd, rect: Rect::default(), visible: false, buf: Backbuffer::new() })
     }
 
-    /// Paints a fresh `r`-sized DIB with `paint(dc, pixels, w, h)` and puts it on screen at `r`. False if painting failed.
+    /// Paints `r` with `paint(dc, pixels, w, h)` into the reusable back-buffer (DC kept across sizes; bitmap recreated
+    /// only when the size changes) and puts it on screen at `r`. False if painting failed.
     pub fn push(&mut self, r: Rect, paint: impl FnOnce(HDC, &mut [u32], i32, i32) -> bool) -> bool {
-        let ok = push_to(self.hwnd, r, paint);
+        let (w, h) = (r.width(), r.height());
+        if w <= 0 || h <= 0 || !self.buf.ensure(w, h) {
+            return false;
+        }
+        let ok = unsafe {
+            let px = std::slice::from_raw_parts_mut(self.buf.bits, (w * h) as usize);
+            if !paint(self.buf.dc, px, w, h) {
+                false
+            } else {
+                GdiFlush();
+                let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+                let (dst, size, src) = (POINT { x: r.left, y: r.top }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
+                let screen = GetDC(null_mut());
+                let r = UpdateLayeredWindow(self.hwnd, screen, &dst, &size, self.buf.dc, &src, 0, &blend, ULW_ALPHA) != 0;
+                ReleaseDC(null_mut(), screen);
+                r
+            }
+        };
         if ok {
             self.rect = r;
         }

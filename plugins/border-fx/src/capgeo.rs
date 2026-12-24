@@ -54,6 +54,18 @@ impl Geo {
         let m = |r: Rect| Rect { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy };
         Geo { bar: m(self.bar), buttons: m(self.buttons), slots: self.slots }
     }
+
+    /// This title bar recomputed for a new frame WITHOUT asking the app again. The caption buttons stay the same size,
+    /// pinned to the right edge (as every standard title bar lays them out), and the title fills the rest. Used during
+    /// a resize so a blocking WM_GETTITLEBARINFOEX is not sent on every size change -- only the height change (rare
+    /// during a drag) forces a real re-query by the caller.
+    pub fn for_frame(&self, frame: Rect) -> Geo {
+        let dy = frame.top + 1 - self.bar.top;
+        let group_w = self.bar.right - self.buttons.left; // buttons' total width, kept constant
+        let bar = Rect { left: frame.left + 1, top: frame.top + 1, right: frame.right - 1, bottom: self.bar.bottom + dy };
+        let buttons = Rect { left: (bar.right - group_w).max(bar.left), ..bar };
+        Geo { bar, buttons, slots: self.slots }
+    }
 }
 
 /// The title bar of a window with a standard one, `None` for an app that draws its own (or has none).
@@ -147,5 +159,26 @@ mod tests {
         let m = g.shifted(10, -5);
         assert_eq!(m.bar, r(395, 246, 1175, 284));
         assert_eq!(m.slots, g.slots);
+    }
+
+    #[test]
+    fn for_frame_keeps_the_buttons_at_the_right_edge_without_requerying() {
+        let g = geo(&winforms()).unwrap();
+        let group_w = g.bar.right - g.buttons.left;
+        // the window is dragged wider and taller-at-the-bottom (same top): new frame right +200, bottom +100
+        let wider = g.for_frame(r(384, 250, 1366, 791));
+        assert_eq!(wider.bar.top, g.bar.top, "same title-bar top");
+        assert_eq!(wider.bar.bottom, g.bar.bottom, "title-bar height unchanged");
+        assert_eq!(wider.bar.right, 1365);
+        assert_eq!(wider.bar.right - wider.buttons.left, group_w, "button group keeps its width");
+        assert_eq!(wider.slots, g.slots, "slots are relative to buttons.left, so they stay");
+    }
+
+    #[test]
+    fn for_frame_follows_a_move_too() {
+        let g = geo(&winforms()).unwrap();
+        let moved = g.for_frame(r(484, 350, 1266, 791));
+        assert_eq!(moved.bar.left, 485);
+        assert_eq!(moved.bar.top, 351);
     }
 }

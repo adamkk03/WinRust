@@ -99,11 +99,15 @@ impl Tracker {
             d.border = None;
         }
 
-        // the title bar: only over a standard one; the layout is read again when the size changes
+        // The title bar, only over a standard one. To stay responsive during a resize we avoid the blocking
+        // WM_GETTITLEBARINFOEX query: if the layout is already known and the HEIGHT is unchanged (the usual case while
+        // dragging an edge or corner), recompute it arithmetically from the new frame. We re-query only on first
+        // sight or when the title-bar height could have changed (a height change).
         let geo = match d.geo {
             Some((at, g)) if at.width() == frame.width() && at.height() == frame.height() => {
                 g.map(|g| g.shifted(frame.left - at.left, frame.top - at.top))
             }
+            Some((at, Some(g))) if at.height() == frame.height() => Some(g.for_frame(frame)),
             _ => chrome::inputs(hwnd, frame, scale).and_then(|i| capgeo::geo(&i)),
         };
         d.geo = Some((frame, geo));
