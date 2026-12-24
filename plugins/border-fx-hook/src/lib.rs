@@ -1,10 +1,11 @@
 //! border-fx-hook: the optional DLL border-fx injects into an app (M3.8) so it learns that app's window moves and
 //! resizes IN THE SAME FRAME they happen, instead of a frame late through the system WinEvent hook.
 //!
-//! Injection uses `SetWindowsHookExW(WH_CALLWNDPROC, call_wnd_proc, this_dll, target_thread_id)` on the border-fx
+//! Injection uses `SetWindowsHookExW(WH_CALLWNDPROCRET, call_wnd_proc, this_dll, target_thread_id)` on the border-fx
 //! side: Windows maps this DLL into the target process and calls [`subclass::call_wnd_proc`] on the window's own
-//! thread for each message. That runs in the app's resize loop, so the frame is read in-frame and forwarded to
-//! border-fx by `WM_COPYDATA`. The DLL draws nothing and is removed cleanly with `UnhookWindowsHookEx`.
+//! thread AFTER each message it processes. That runs in the app's resize loop once the window has applied the move, so
+//! the frame is read in step with the app's repaint and forwarded to border-fx by `WM_COPYDATA`. The DLL draws nothing
+//! and is removed cleanly with `UnhookWindowsHookEx`.
 //!
 //! This crate is entirely separate from border-fx and only built when injection is wanted, so a PR can leave it out.
 

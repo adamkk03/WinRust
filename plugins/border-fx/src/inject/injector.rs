@@ -1,9 +1,11 @@
 //! Injects `border-fx-hook.dll` into a target app via a thread-scoped `WH_CALLWNDPROC` hook, and removes it cleanly.
 //!
-//! `SetWindowsHookExW(WH_CALLWNDPROC, call_wnd_proc, hook_dll, target_thread_id)` is the right mechanism: Windows maps
-//! the DLL into the target process and calls the hook proc ON THE WINDOW'S OWN THREAD for every message it processes.
-//! That is where reading the resize is valid and in-frame. (The earlier `CreateRemoteThread` + `SetWindowSubclass`
-//! approach failed because a remote thread is not the window's UI thread, so the subclass never installed.)
+//! `SetWindowsHookExW(WH_CALLWNDPROCRET, call_wnd_proc, hook_dll, target_thread_id)` is the right mechanism: Windows
+//! maps the DLL into the target process and calls the hook proc ON THE WINDOW'S OWN THREAD after each message it
+//! processes. That is where reading the resize is valid and in step with the app's repaint. (The earlier
+//! `CreateRemoteThread` + `SetWindowSubclass` approach failed because a remote thread is not the window's UI thread,
+//! so the subclass never installed. The pre-processing `WH_CALLWNDPROC` worked but made the border LEAD the window, so
+//! we use the RET variant to resync.)
 //!
 //! border-fx loads the hook DLL into ITSELF once (to get the module handle and the hook proc address), then installs
 //! one hook per target UI thread. `UnhookWindowsHookEx` on exit removes it and lets Windows unload the DLL from the
@@ -14,7 +16,7 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    HHOOK, HOOKPROC, SetWindowsHookExW, UnhookWindowsHookEx, GetWindowThreadProcessId, WH_CALLWNDPROC,
+    HHOOK, HOOKPROC, SetWindowsHookExW, UnhookWindowsHookEx, GetWindowThreadProcessId, WH_CALLWNDPROCRET,
 };
 
 /// The DLL file name border-fx injects, expected next to border-fx.exe.
@@ -85,7 +87,7 @@ impl Injected {
             return true; // already hooked this thread (one hook covers all its windows)
         }
         let Some(d) = dll() else { return false };
-        let h: HHOOK = unsafe { SetWindowsHookExW(WH_CALLWNDPROC, d.proc, d.hmod as _, tid) };
+        let h: HHOOK = unsafe { SetWindowsHookExW(WH_CALLWNDPROCRET, d.proc, d.hmod as _, tid) };
         if h.is_null() {
             return false; // elevated / protected thread we cannot hook: caller falls back to the overlay
         }

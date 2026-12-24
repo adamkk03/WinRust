@@ -15,7 +15,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, FindWindowW, GetWindowRect, SendMessageW, CWPSTRUCT, HC_ACTION, WM_COPYDATA, WM_SIZE,
+    CallNextHookEx, FindWindowW, GetWindowRect, SendMessageW, CWPRETSTRUCT, HC_ACTION, WM_COPYDATA, WM_SIZE,
     WM_WINDOWPOSCHANGED,
 };
 
@@ -53,16 +53,18 @@ fn forward(hwnd: HWND) {
     unsafe { SendMessageW(recv, WM_COPYDATA, hwnd as WPARAM, &cds as *const COPYDATASTRUCT as LPARAM) };
 }
 
-/// The `WH_CALLWNDPROC` hook procedure. `lparam` is a `CWPSTRUCT` for the message about to be processed by a window on
-/// this thread. On a move/resize of a top-level window, forward its frame to border-fx.
+/// The `WH_CALLWNDPROCRET` hook procedure. `lparam` is a `CWPRETSTRUCT` for a message a window on this thread has JUST
+/// finished processing. We use the RET hook (not the pre-processing `WH_CALLWNDPROC`) deliberately: reading the frame
+/// AFTER the window proc has handled the move/resize keeps our border in step with the app's own repaint. The
+/// pre-processing hook read the rect before the window applied it, so the border visibly LED the window.
 ///
 /// # Safety
-/// Called by Windows as a hook proc; `lparam` points to a valid `CWPSTRUCT` when `code == HC_ACTION`.
+/// Called by Windows as a hook proc; `lparam` points to a valid `CWPRETSTRUCT` when `code == HC_ACTION`.
 #[unsafe(no_mangle)]
 pub extern "system" fn call_wnd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let _ = catch_unwind(|| {
-            let cwp = unsafe { &*(lparam as *const CWPSTRUCT) };
+            let cwp = unsafe { &*(lparam as *const CWPRETSTRUCT) };
             if cwp.message == WM_WINDOWPOSCHANGED || cwp.message == WM_SIZE {
                 forward(cwp.hwnd);
             }
