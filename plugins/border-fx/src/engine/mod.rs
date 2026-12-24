@@ -14,6 +14,7 @@
 //! Win 11-only tiers (`NativeEngine` via `DWMWA_BORDER_COLOR`, true acrylic via `DWMWA_SYSTEMBACKDROP_TYPE`) are a TODO:
 //! the current goal is Windows 10. See the plan's M3.4 / M3.6.
 
+pub mod dcomp;
 pub mod layered;
 
 use crate::capgeo::Geo;
@@ -70,8 +71,13 @@ pub trait DecorEngine {
     fn restack(&mut self, hwnd: HWND);
 }
 
-/// Picks the engine for this OS. Windows 10 uses the layered engine today; M3.2 swaps in the DComp engine here, and
-/// the layered engine stays as the fallback (M3.7) when DComp cannot be created (no GPU, RDP, policy).
+/// Picks the engine for this OS. The DirectComposition engine is the Windows 10 goal (a GPU-composed border that
+/// resizes without a CPU repaint); if its device cannot be created (no GPU, remote desktop, a policy block) the
+/// layered engine is the fallback (M3.7). A Windows 11-native engine (`DWMWA_BORDER_COLOR`) is a later milestone
+/// (M3.4); until then Windows 11 also uses the DComp/layered path.
 pub fn pick(_win11: bool) -> Box<dyn DecorEngine> {
-    Box::new(layered::LayeredEngine::new())
+    match dcomp::DCompEngine::create() {
+        Some(e) => Box::new(e),
+        None => Box::new(layered::LayeredEngine::new()),
+    }
 }
