@@ -30,8 +30,10 @@ fn render(dc: &ID2D1DeviceContext, ox: f32, oy: f32, w: f32, h: f32, l: &Look) -
         radiusY: r,
     };
     let e = (l.pad + l.overlap) as f32;
+    // IMPORTANT: the context from IDCompositionSurface::BeginDraw is ALREADY in a drawing state. Do NOT call D2D
+    // BeginDraw/EndDraw on it (that returns D2DERR_WRONG_STATE and the whole ring fails to appear). Draw straight on
+    // the context; the surface's EndDraw (in window.rs) finishes the batch.
     unsafe {
-        dc.BeginDraw();
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         dc.Clear(Some(&color(0))); // transparent; the ring is the only opaque content
         let brush = dc.CreateSolidColorBrush(&color(l.argb), None)?;
@@ -42,7 +44,6 @@ fn render(dc: &ID2D1DeviceContext, ox: f32, oy: f32, w: f32, h: f32, l: &Look) -
         outer.CombineWithGeometry(&inner, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink)?;
         sink.Close()?;
         dc.FillGeometry(&path, &brush, None);
-        dc.EndDraw(None, None)?;
     }
     Ok(())
 }
