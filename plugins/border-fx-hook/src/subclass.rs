@@ -1,34 +1,23 @@
-//! The window subclass that runs inside the hooked app. On every move/resize message -- which arrive SYNCHRONOUSLY in
-//! the app's own resize loop, the whole point of injecting -- it reads the window's visible frame and posts it to
-//! border-fx by `WM_COPYDATA`. It draws nothing and loads no graphics; it only measures and forwards.
+//! The `WH_CALLWNDPROC` hook that runs inside the hooked app's UI thread. Windows injects this DLL into the target and
+//! calls [`call_wnd_proc`] for every message that thread's windows process -- SYNCHRONOUSLY, in the app's own message
+//! loop, so a resize is seen in the same frame it happens (the whole point of injecting). On a move/resize message it
+//! reads the window's visible frame and forwards it to border-fx by `WM_COPYDATA`. It draws nothing.
 //!
-//! Panic safety: the workspace builds with `panic = "abort"`, so an unguarded panic here would abort the HOST app.
-//! Every entry point wraps its body in `catch_unwind` and swallows the result, so the host can never be taken down by
-//! a bug in this code.
+//! Running in the hook proc (not a remote-thread subclass) is what makes this correct: `SetWindowSubclass` must run on
+//! the window's own thread, which a `CreateRemoteThread` worker is not -- that failed. The hook proc IS on that thread.
+//!
+//! Panic safety: the whole body is wrapped in `catch_unwind` (the crate is `panic = "unwind"`), so a bug here can
+//! never unwind into -- and abort -- the host app.
 
 use crate::ipc::{self, FramePacket};
 use std::panic::catch_unwind;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowRect, SendMessageW, WM_COPYDATA, WM_DESTROY, WM_EXITSIZEMOVE, WM_SIZE, WM_WINDOWPOSCHANGED,
+    CallNextHookEx, FindWindowW, GetWindowRect, SendMessageW, CWPSTRUCT, HC_ACTION, WM_COPYDATA, WM_SIZE,
+    WM_WINDOWPOSCHANGED,
 };
-
-/// A fixed id for our subclass, so install/remove refer to the same one.
-const SUBCLASS_ID: usize = 0xB0_4DE4;
-
-/// Installs the subclass on `hwnd` (idempotent: a second install on the same window replaces the first). Returns
-/// whether it took. Called by `lib.rs` from the injected thread.
-pub fn install(hwnd: HWND) -> bool {
-    catch_unwind(|| unsafe { SetWindowSubclass(hwnd, Some(proc_), SUBCLASS_ID, 0) != 0 }).unwrap_or(false)
-}
-
-/// Removes the subclass from `hwnd`, so the window is exactly as it was before.
-pub fn uninstall(hwnd: HWND) {
-    let _ = catch_unwind(|| unsafe { RemoveWindowSubclass(hwnd, Some(proc_), SUBCLASS_ID) });
-}
 
 /// The window's visible frame (DWM extended bounds, falling back to `GetWindowRect`), screen px.
 fn frame(hwnd: HWND) -> Option<RECT> {
@@ -51,7 +40,7 @@ fn forward(hwnd: HWND) {
     let class = ipc::receiver_class_w();
     let recv = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
     if recv.is_null() {
-        return; // border-fx not running (or no receiver yet): nothing to do
+        return; // border-fx not running: nothing to do
     }
     let Some(r) = frame(hwnd) else { return };
     let packet = FramePacket { hwnd: hwnd as u64, left: r.left, top: r.top, right: r.right, bottom: r.bottom };
@@ -64,12 +53,20 @@ fn forward(hwnd: HWND) {
     unsafe { SendMessageW(recv, WM_COPYDATA, hwnd as WPARAM, &cds as *const COPYDATASTRUCT as LPARAM) };
 }
 
-extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _ref: usize) -> LRESULT {
-    // Guard the whole body: a panic must never unwind into the host app (which would abort it under panic=abort).
-    let _ = catch_unwind(|| match msg {
-        WM_WINDOWPOSCHANGED | WM_SIZE | WM_EXITSIZEMOVE => forward(hwnd),
-        WM_DESTROY => uninstall(hwnd),
-        _ => {}
-    });
-    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+/// The `WH_CALLWNDPROC` hook procedure. `lparam` is a `CWPSTRUCT` for the message about to be processed by a window on
+/// this thread. On a move/resize of a top-level window, forward its frame to border-fx.
+///
+/// # Safety
+/// Called by Windows as a hook proc; `lparam` points to a valid `CWPSTRUCT` when `code == HC_ACTION`.
+#[unsafe(no_mangle)]
+pub extern "system" fn call_wnd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let _ = catch_unwind(|| {
+            let cwp = unsafe { &*(lparam as *const CWPSTRUCT) };
+            if cwp.message == WM_WINDOWPOSCHANGED || cwp.message == WM_SIZE {
+                forward(cwp.hwnd);
+            }
+        });
+    }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }

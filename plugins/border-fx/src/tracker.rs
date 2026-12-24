@@ -42,13 +42,25 @@ pub struct Tracker {
     foreground: isize,
     facts: HashMap<isize, Facts>,
     infos: HashMap<isize, Info>,
+    /// The DLL-injection manager (optional `inject` feature): loads the hook into opted-in apps for in-frame resize.
+    #[cfg(feature = "inject")]
+    inject: crate::inject::Manager,
 }
 
 impl Tracker {
     pub fn new(cfg: Config) -> Tracker {
         let foreground = unsafe { GetForegroundWindow() } as isize;
         let win11 = winrust_common::win11();
-        Tracker { cfg, win11, engine: engine::pick(win11), foreground, facts: HashMap::new(), infos: HashMap::new() }
+        Tracker {
+            cfg,
+            win11,
+            engine: engine::pick(win11),
+            foreground,
+            facts: HashMap::new(),
+            infos: HashMap::new(),
+            #[cfg(feature = "inject")]
+            inject: crate::inject::Manager::new(),
+        }
     }
 
     /// Re-reads the settings file into `self.cfg`, then re-evaluates every window, so a change in the settings window
@@ -59,6 +71,8 @@ impl Tracker {
     }
 
     /// Re-evaluates one window: paints, moves and stacks its decor, or takes it off if the window no longer qualifies.
+    /// The frame comes from `visible_frame` (the WinEvent path). The injected fast path reuses `apply_frame` with the
+    /// rect the hook delivered in-frame.
     pub fn update(&mut self, hwnd: HWND) {
         let key = hwnd as isize;
         if hwnd.is_null() || winfacts::is_own_process(hwnd) {
@@ -74,11 +88,25 @@ impl Tracker {
             self.hide(hwnd);
             return;
         }
+        // If this exe is opted into injection, make sure the hook is loaded and subclassing the window. Once hooked,
+        // the window's resizes arrive in-frame through `inject_frame`; this WinEvent path still runs for moves,
+        // focus, z-order, etc. Injection failure is silent -- the window just keeps the WinEvent/overlay path.
+        #[cfg(feature = "inject")]
+        if self.cfg.should_inject(&info.exe) {
+            self.inject.ensure(hwnd);
+        }
         let drivable = info.drivable;
         let Some(frame) = geometry::visible_frame(hwnd) else {
             self.hide(hwnd);
             return;
         };
+        self.apply_frame(hwnd, key, frame, drivable);
+    }
+
+    /// Applies the decor for `hwnd` at a known `frame`. Shared by the WinEvent path (`update`) and the injected
+    /// fast path (`inject_frame`): everything from the DPI/colours down that depends only on the frame.
+    fn apply_frame(&mut self, hwnd: HWND, key: isize, frame: Rect, drivable: bool) {
+        let facts = winfacts::read(hwnd);
         let dpi = winfacts::dpi(hwnd);
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
         let focused = key == self.foreground;
@@ -135,6 +163,20 @@ impl Tracker {
         }
     }
 
+    /// The injected fast path: the hook in the app delivered `frame` in the same frame the window resized. Apply the
+    /// decor straight from it, skipping the laggy WinEvent round-trip. Only runs for a window we have already seen
+    /// (so its facts are cached) and only while injection is on.
+    #[cfg(feature = "inject")]
+    pub fn inject_frame(&mut self, hwnd: HWND, frame: Rect) {
+        let key = hwnd as isize;
+        let Some(info) = self.infos.get(&key) else { return }; // not yet tracked by the WinEvent path
+        if !self.cfg.enabled || !self.inject.is_hooked(hwnd) {
+            return;
+        }
+        let drivable = info.drivable;
+        self.apply_frame(hwnd, key, frame, drivable);
+    }
+
     /// A new foreground window: it and the one before it repaint in their new colours, every other decor keeps its
     /// pixels and is only re-stacked.
     pub fn focus(&mut self, hwnd: HWND) {
@@ -170,6 +212,10 @@ impl Tracker {
         self.engine.forget(hwnd);
         self.facts.remove(&(hwnd as isize));
         self.infos.remove(&(hwnd as isize));
+        // A destroyed window may have been the last one of an injected process; reap any process that has since
+        // exited so its handle is closed and it is not re-used stale.
+        #[cfg(feature = "inject")]
+        self.inject.forget_dead();
     }
 }
 

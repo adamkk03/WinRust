@@ -50,6 +50,13 @@ fn claim_single_instance() -> bool {
     }
 }
 
+/// The exe name after `--inject-test` on the command line, if present (dev/testing of the inject feature).
+#[cfg(feature = "inject")]
+fn inject_test_exe() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter().position(|a| a == "--inject-test").and_then(|i| args.get(i + 1)).cloned()
+}
+
 /// `EnumWindows` callback: hand every top-level window to the tracker once at startup, so windows already open when
 /// border-fx launches get a border at once (not only on their next event).
 extern "system" fn seed(hwnd: HWND, _lparam: LPARAM) -> i32 {
@@ -74,6 +81,17 @@ fn main() {
     if std::env::args().any(|a| a == "--no-caption") {
         cfg.caption.enabled = false;
     }
+    // Dev/testing: `--inject-test <exe>` turns on injection for exactly one app (the "test on one app" mode). Only
+    // honoured when built with the optional `inject` feature; otherwise the flag is ignored.
+    #[cfg(feature = "inject")]
+    if let Some(exe) = inject_test_exe() {
+        cfg.inject.enabled = true;
+        cfg.inject.test_exe = Some(exe.to_ascii_lowercase());
+    }
+    // The hidden receiver window the injected hook posts frames to; kept alive for the session.
+    #[cfg(feature = "inject")]
+    let _recv = inject::recv::Receiver::create();
+
     let _hooks = hook::Hooks::install(tracker::Tracker::new(cfg));
     unsafe { EnumWindows(Some(seed), 0) };
 
