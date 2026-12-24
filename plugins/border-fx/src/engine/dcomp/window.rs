@@ -9,7 +9,7 @@ use crate::geometry::Rect;
 use crate::look::Look;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
-use windows::Win32::Graphics::DirectComposition::{IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2};
+use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVirtualSurface, IDCompositionVisual2};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn};
@@ -42,6 +42,11 @@ pub struct Host {
     hwnd: HWND,
     _target: IDCompositionTarget,
     border: IDCompositionVisual2,
+    /// One virtual surface for the border's whole life: `Resize` grows it in place without reallocating the backing
+    /// store (the per-event `CreateSurface` + `SetContent` of M3.2 was the race that caused blank/stale frames).
+    surface: IDCompositionVirtualSurface,
+    /// How big the virtual surface has been grown to (grown, never shrunk).
+    cap: (i32, i32),
     /// The look its surface was painted with, and the host rect it sits at; `None` until the first paint.
     look: Option<Look>,
     rect: Rect,
@@ -67,14 +72,21 @@ impl Host {
             return None;
         }
         let host = windows::Win32::Foundation::HWND(hwnd as _);
-        let make = || -> windows::core::Result<(IDCompositionTarget, IDCompositionVisual2)> {
+        type Built = (IDCompositionTarget, IDCompositionVisual2, IDCompositionVirtualSurface);
+        let make = || -> windows::core::Result<Built> {
             let target = unsafe { dev.dcomp.CreateTargetForHwnd(host, true) }?;
             let border = unsafe { dev.dcomp.CreateVisual() }?;
+            // One virtual surface for the visual's life; it is Resized and redrawn in place, never replaced.
+            let surface: IDCompositionVirtualSurface =
+                unsafe { dev.dcomp.CreateVirtualSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) }?;
+            unsafe { border.SetContent(&surface) }?;
             unsafe { target.SetRoot(&border) }?;
-            Ok((target, border))
+            Ok((target, border, surface))
         };
         match make() {
-            Ok((_target, border)) => Some(Host { hwnd, _target, border, look: None, rect: Rect::default(), region: (0, 0), visible: false }),
+            Ok((_target, border, surface)) => {
+                Some(Host { hwnd, _target, border, surface, cap: (0, 0), look: None, rect: Rect::default(), region: (0, 0), visible: false })
+            }
             Err(_) => {
                 unsafe { DestroyWindow(hwnd) };
                 None
@@ -85,7 +97,7 @@ impl Host {
     /// Puts the border around `frame` with `look`. The host spans the padded rect; the ring surface is re-rendered
     /// only when the pixel size or the look changes (a move or same-size resize re-renders nothing). Returns false if
     /// a needed GPU step failed (the engine then drops this host and may fall back).
-    pub fn place(&mut self, dev: &Devices, frame: Rect, look: Look) -> bool {
+    pub fn place(&mut self, frame: Rect, look: Look) -> bool {
         let p = look.pad;
         let r = Rect { left: frame.left - p, top: frame.top - p, right: frame.right + p, bottom: frame.bottom + p };
         let (w, h) = (r.width(), r.height());
@@ -104,13 +116,17 @@ impl Host {
             self.set_region(w, h, &look);
             self.region = (w, h);
         }
+        // Clip the visual to the current size: the virtual surface is grown and never shrunk, so without this clip a
+        // shrink would show the stale pixels in the extra capacity beyond the window.
+        let clip = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
+        let _ = unsafe { self.border.SetClip2(&clip) };
         self.rect = r;
         self.visible = true;
 
         // Then the ring content, only when the size or look changed. A miss leaves `look` unchanged so the next event
         // re-renders at the current size; the geometry above already tracks the window regardless.
         if resized || self.look != Some(look) {
-            if self.render(dev, w, h, &look) {
+            if self.render(w, h, &look) {
                 self.look = Some(look);
             } else {
                 return false;
@@ -140,23 +156,31 @@ impl Host {
         }
     }
 
-    /// Renders the ring into a fresh DComp surface sized `w` x `h` and sets it as the border visual's content.
-    fn render(&mut self, dev: &Devices, w: i32, h: i32, look: &Look) -> bool {
+    /// Redraws the ring into the persistent virtual surface, growing it first if the window outgrew it. The visual's
+    /// content is set once (in `new`), so this never swaps content -- only its pixels change.
+    fn render(&mut self, w: i32, h: i32, look: &Look) -> bool {
         if w <= 0 || h <= 0 {
             return false;
         }
+        // Grow the virtual surface if the window outgrew it (never shrink: a shrink keeps the allocation for the next
+        // grow and avoids churn). The visual is clipped to the current w x h in `place`, so extra capacity is hidden.
+        if w > self.cap.0 || h > self.cap.1 {
+            let (nw, nh) = (w.max(self.cap.0), h.max(self.cap.1));
+            if unsafe { self.surface.Resize(nw as u32, nh as u32) }.is_err() {
+                return false;
+            }
+            self.cap = (nw, nh);
+        }
         let draw = || -> windows::core::Result<()> {
-            let surface: IDCompositionSurface =
-                unsafe { dev.dcomp.CreateSurface(w as u32, h as u32, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) }?;
+            let update = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
             let mut offset = POINT { x: 0, y: 0 };
             let dc: windows::Win32::Graphics::Direct2D::ID2D1DeviceContext =
-                unsafe { surface.BeginDraw(None, &mut offset as *mut _ as *mut _) }?;
+                unsafe { self.surface.BeginDraw(Some(&update as *const _ as *const _), &mut offset as *mut _ as *mut _) }?;
             let ok = ring::draw(&dc, offset.x as f32, offset.y as f32, w as f32, h as f32, look);
-            unsafe { surface.EndDraw() }?;
+            unsafe { self.surface.EndDraw() }?;
             if !ok {
                 return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
             }
-            unsafe { self.border.SetContent(&surface) }?;
             Ok(())
         };
         draw().is_ok()

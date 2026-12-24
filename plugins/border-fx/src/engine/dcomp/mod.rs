@@ -50,7 +50,7 @@ impl DecorEngine for DCompEngine {
                 // the host and retry on the next event instead of destroying it -- destroying it was why the border
                 // sometimes vanished mid-drag and never came back. place() leaves its state unchanged on a miss, so
                 // the next event re-renders at the current size.
-                let _ = h.place(&self.dev, input.frame, l);
+                let _ = h.place(input.frame, l);
             }
         } else {
             self.hosts.remove(&key);
