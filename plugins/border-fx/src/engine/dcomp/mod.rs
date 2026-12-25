@@ -2,6 +2,7 @@
 //! 9-slice border ring, full-width title bar, and caption buttons inside a single visual tree, committed atomically in
 //! one `Commit()`. Zero `UpdateLayeredWindow`, zero per-resize `BeginDraw`, and ~4 KB shared border VRAM.
 
+mod bar_paint;
 mod buttons;
 mod buttons_paint;
 mod device;
@@ -46,10 +47,13 @@ impl DecorEngine for DCompEngine {
                 }
             }
             if let Some(h) = self.hosts.get_mut(&key) {
-                let border = input.want_border.then(|| {
+                let need_look = input.want_border || (cap_geo.is_some() && input.caption.style_titlebar);
+                let resolved = need_look.then(|| {
                     look::look_with(&input.border, input.dpi, input.win11, input.focused, input.colors.bg, input.anim_phase)
                 });
-                let _ = h.place(&mut self.dev, input, border, cap_geo);
+                let border = resolved.filter(|_| input.want_border);
+                let title_look = resolved.filter(|_| input.caption.style_titlebar);
+                let _ = h.place(&mut self.dev, input, border, title_look, cap_geo);
             }
         } else {
             self.hosts.remove(&key);

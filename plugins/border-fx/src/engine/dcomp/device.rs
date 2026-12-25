@@ -4,6 +4,7 @@
 //! Sharing 4x4 solid tiles and 9-slice ring corner surfaces across EVERY decorated window cuts border VRAM from
 //! ~9 MB per window to ~4 KB for the entire desktop, and makes every resize a pure GPU transform + `Commit()`.
 
+use super::bar_paint::{self, BarBgKey};
 use super::ring::{self, RingAssets, RingKey};
 use super::text;
 use crate::look::Look;
@@ -38,6 +39,7 @@ pub struct Devices {
     pub wic: Option<IWICImagingFactory>,
     solids: HashMap<u32, IDCompositionSurface>,
     rings: HashMap<RingKey, RingAssets>,
+    bar_bgs: HashMap<BarBgKey, IDCompositionSurface>,
 }
 
 impl Devices {
@@ -56,7 +58,7 @@ impl Devices {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let wic = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
 
-        Some(Devices { _d3d: d3d, _d2d: d2d, dcomp, dw, wic, solids: HashMap::new(), rings: HashMap::new() })
+        Some(Devices { _d3d: d3d, _d2d: d2d, dcomp, dw, wic, solids: HashMap::new(), rings: HashMap::new(), bar_bgs: HashMap::new() })
     }
 
     /// Returns a cached 4x4 solid-colour surface (64 bytes VRAM, shared across all windows).
@@ -84,6 +86,19 @@ impl Devices {
         let assets = ring::build_assets(&self.dcomp, &look)?;
         self.rings.insert(key, assets.clone());
         Some(assets)
+    }
+
+    /// Returns a cached clamp-padded styled title-bar background surface (16 KB VRAM, shared across all windows).
+    pub fn bar_bg(&mut self, key: BarBgKey) -> Option<IDCompositionSurface> {
+        if let Some(s) = self.bar_bgs.get(&key) {
+            return Some(s.clone());
+        }
+        if self.bar_bgs.len() >= MAX_CACHE {
+            self.bar_bgs.clear();
+        }
+        let surf = bar_paint::build(&self.dcomp, key)?;
+        self.bar_bgs.insert(key, surf.clone());
+        Some(surf)
     }
 
     /// Flushes all pending visual-tree changes to DWM in a single atomic commit.

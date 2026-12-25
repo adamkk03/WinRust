@@ -7,6 +7,7 @@
 //!    `inner_radius`, holding `title` + `buttons`), so buttons are NEVER occluded by thick borders (even at 6 px) and
 //!    the title bar's top corners smoothly match the ring's inner rounding.
 
+use super::bar_paint::BarBgKey;
 use super::buttons::ButtonsVisual;
 use super::device::Devices;
 use super::ring::RingVisual;
@@ -154,7 +155,7 @@ impl Host {
     }
 
     /// Full update: positions the single host window with uniform `total_pad` on all 4 sides and updates ring + caption.
-    pub fn place(&mut self, dev: &mut Devices, input: &DecorInput, border: Option<Look>, cap_geo: Option<Geo>) -> bool {
+    pub fn place(&mut self, dev: &mut Devices, input: &DecorInput, border: Option<Look>, title_look: Option<Look>, cap_geo: Option<Geo>) -> bool {
         let pad = border.map_or(0, |l| l.total_pad());
         let r = Rect {
             left: input.frame.left - pad,
@@ -211,7 +212,8 @@ impl Host {
                     }
                 }
                 if let Some(t) = self.title.as_mut() {
-                    let spec = TitleSpec { bar: g.bar, title_w: g.title().width(), text: input.title, icon: input.icon, focused: input.focused, colors: input.colors, scale: input.scale };
+                    let bar_bg = title_look.and_then(|l| BarBgKey::from_look(&l, input.colors.bg, input.focused, input.colors.dark));
+                    let spec = TitleSpec { bar: g.bar, title_w: g.title().width(), text: input.title, icon: input.icon, focused: input.focused, colors: input.colors, scale: input.scale, bar_bg };
                     if !t.update(dev, (g.bar.left - r.left) as f32, (g.bar.top - r.top) as f32, &spec) { ok = false; }
                 } else { ok = false; }
                 if let Some(b) = self.buttons.as_mut() {

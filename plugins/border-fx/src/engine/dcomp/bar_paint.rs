@@ -1,0 +1,155 @@
+//! Cached GPU title-bar background painter for M4 effects: renders a tiny clamp-padded `(BAR_W + 2) x BAR_H` surface
+//! once per `(effect, bg, top_left, top_right, strength, focused)` and stretches it across any window's title bar on
+//! the GPU with zero `BeginDraw` on resize.
+
+use crate::config::Effect;
+use crate::look::Look;
+use crate::theme;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1DeviceContext,
+    ID2D1LinearGradientBrush, ID2D1RenderTarget,
+};
+use windows::Win32::Graphics::DirectComposition::{IDCompositionDesktopDevice, IDCompositionSurface};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
+use windows_numerics::Vector2;
+use windows_sys::Win32::Foundation::{POINT, RECT};
+
+/// Interior width & height of the shared styled title-bar surface (16 KB VRAM, bilinearly stretched on GPU).
+pub const BAR_W: i32 = 128;
+pub const BAR_H: i32 = 32;
+
+/// Cache key for a styled title-bar background surface.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BarBgKey {
+    pub bg: u32,
+    pub left: u32,
+    pub right: u32,
+    pub effect: u8,
+    pub strength_q: u16,
+    pub focused: bool,
+    pub dark: bool,
+}
+
+impl BarBgKey {
+    /// Returns `Some(key)` when `look` should paint an effect-styled title bar, or `None` to reuse the 4x4 solid `bg`.
+    pub fn from_look(look: &Look, bg: u32, focused: bool, dark: bool) -> Option<BarBgKey> {
+        let (left, right) = (look.corners[0] & 0xFF_FFFF, look.corners[1] & 0xFF_FFFF);
+        if look.effect == Effect::Solid && left == bg && right == bg {
+            return None;
+        }
+        let effect = match look.effect {
+            Effect::Solid => 0, Effect::Gradient => 1, Effect::Glow => 2, Effect::Shadow => 3,
+            Effect::Glass => 4, Effect::Pulse => 5, Effect::Rainbow => 6,
+        };
+        Some(BarBgKey { bg, left, right, effect, strength_q: (look.strength * 100.0).round() as u16, focused, dark })
+    }
+}
+
+fn col(rgb: u32, a: f32) -> D2D1_COLOR_F {
+    let c = |s: u32| ((rgb >> s) & 255) as f32 / 255.0;
+    D2D1_COLOR_F { r: c(16), g: c(8), b: c(0), a: a.clamp(0.0, 1.0) }
+}
+
+fn lin_brush(dc: &ID2D1DeviceContext, p0: (f32, f32), p1: (f32, f32), stops: &[D2D1_GRADIENT_STOP]) -> windows::core::Result<ID2D1LinearGradientBrush> {
+    let rt: &ID2D1RenderTarget = dc;
+    let coll = unsafe { rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) }?;
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: Vector2 { X: p0.0, Y: p0.1 },
+        endPoint: Vector2 { X: p1.0, Y: p1.1 },
+    };
+    unsafe { rt.CreateLinearGradientBrush(&props, None, &coll) }
+}
+
+/// Paints the clamp-padded `(BAR_W + 2) x BAR_H` styled title-bar surface for `k`.
+pub fn build(dcomp: &IDCompositionDesktopDevice, k: BarBgKey) -> Option<IDCompositionSurface> {
+    let (w, h) = (BAR_W + 2, BAR_H);
+    let make = || -> windows::core::Result<IDCompositionSurface> {
+        let surf = unsafe {
+            dcomp.CreateSurface(w as u32, h as u32, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)
+        }?;
+        let update = RECT { left: 0, top: 0, right: w, bottom: h };
+        let mut off = POINT { x: 0, y: 0 };
+        let dc: ID2D1DeviceContext =
+            unsafe { surf.BeginDraw(Some(&update as *const _ as *const _), &mut off as *mut _ as *mut _) }?;
+        let res = paint(&dc, off.x as f32, off.y as f32, w as f32, h as f32, k);
+        unsafe { surf.EndDraw() }?;
+        res?;
+        Ok(surf)
+    };
+    make().ok()
+}
+
+fn paint(dc: &ID2D1DeviceContext, ox: f32, oy: f32, w: f32, h: f32, k: BarBgKey) -> windows::core::Result<()> {
+    let st = (k.strength_q as f32 / 100.0).clamp(0.15, 1.0);
+    let rect = D2D_RECT_F { left: ox, top: oy, right: ox + w, bottom: oy + h };
+    // Keep title text effortlessly legible by blending the effect's top colours gracefully over the WinRust base `bg`.
+    let tint = match k.effect {
+        0 => if k.focused { 0.24 } else { 0.12 },                          // Solid (custom colour)
+        1 => (if k.focused { 0.44 } else { 0.18 }) * st,                   // Gradient / Aurora
+        2 | 5 => (if k.focused { 0.42 } else { 0.14 }) * st,               // Glow / Pulse
+        3 => if k.focused { 0.08 } else { 0.04 },                          // Shadow (subtle elevated tone)
+        4 => (if k.focused { 0.36 } else { 0.16 }) * st,                   // Glass
+        _ => (if k.focused { 0.36 } else { 0.14 }) * st,                   // Rainbow
+    };
+    let c0 = theme::mix(k.bg, k.left, tint);
+    let c1 = theme::mix(k.bg, k.right, tint);
+
+    unsafe { dc.SetDpi(96.0, 96.0) };
+
+    // 1. Horizontal base gradient (clamp-padded at x=1..129 so bilinear GPU stretching never bleeds at the edges).
+    let horiz = lin_brush(
+        dc,
+        (ox + 1.0, oy),
+        (ox + 1.0 + BAR_W as f32, oy),
+        &[D2D1_GRADIENT_STOP { position: 0.0, color: col(c0, 1.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: col(c1, 1.0) }],
+    )?;
+    unsafe { dc.FillRectangle(&rect, &horiz) };
+
+    // 2. Vertical depth / effect finish so the top bar merges naturally with the border above & client area below.
+    let sheen = if k.dark { 0xFFFFFF } else { 0x000000 };
+    match k.effect {
+        2 | 5 => {
+            // Glow / Pulse: bright near top border, gently settling into base `bg` toward the menu/client area.
+            let fade = lin_brush(
+                dc, (ox, oy), (ox, oy + h),
+                &[D2D1_GRADIENT_STOP { position: 0.0, color: col(k.bg, 0.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: col(k.bg, 0.68) }],
+            )?;
+            unsafe { dc.FillRectangle(&rect, &fade) };
+        }
+        4 => {
+            // Liquid Glass: crisp frosted upper highlight band + soft bottom refraction divider.
+            let glass = lin_brush(
+                dc, (ox, oy), (ox, oy + h),
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: col(sheen, 0.16 * st) },
+                    D2D1_GRADIENT_STOP { position: 0.48, color: col(sheen, 0.05 * st) },
+                    D2D1_GRADIENT_STOP { position: 0.52, color: col(0x000000, 0.06 * st) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: col(k.bg, 0.35) },
+                ],
+            )?;
+            unsafe { dc.FillRectangle(&rect, &glass) };
+        }
+        3 => {
+            // Shadow: calm architectural top sheen + subtle bottom lift.
+            let lift = lin_brush(
+                dc, (ox, oy), (ox, oy + h),
+                &[D2D1_GRADIENT_STOP { position: 0.0, color: col(sheen, 0.06) }, D2D1_GRADIENT_STOP { position: 1.0, color: col(0x000000, 0.08) }],
+            )?;
+            unsafe { dc.FillRectangle(&rect, &lift) };
+        }
+        _ => {
+            // Gradient / Aurora / Rainbow / Solid: soft vertical settle toward `bg` so the menu bar transition is seamless.
+            let settle = lin_brush(
+                dc, (ox, oy), (ox, oy + h),
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: col(sheen, 0.06 * st) },
+                    D2D1_GRADIENT_STOP { position: 0.35, color: col(k.bg, 0.0) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: col(k.bg, 0.42) },
+                ],
+            )?;
+            unsafe { dc.FillRectangle(&rect, &settle) };
+        }
+    }
+    Ok(())
+}

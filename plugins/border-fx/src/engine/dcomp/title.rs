@@ -7,6 +7,7 @@
 //!   `geo.title().width()` so text never overlaps the buttons. Measured once per content change to its natural width:
 //!   while the title fits, resizing NEVER repaints `fg` at all (`fast_layout` does zero `BeginDraw`).
 
+use super::bar_paint::{BAR_H, BAR_W, BarBgKey};
 use super::device::{Devices, SOLID_TEX};
 use super::text;
 use crate::geometry::Rect;
@@ -14,7 +15,7 @@ use crate::theme::Colors;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_INTERPOLATION_MODE_LINEAR, ID2D1DeviceContext};
 use windows::Win32::Graphics::DirectComposition::{
-    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionVirtualSurface, IDCompositionVisual2,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, IDCompositionVirtualSurface, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_LEADING;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
@@ -33,6 +34,14 @@ pub struct TitleSpec<'a> {
     pub focused: bool,
     pub colors: Colors,
     pub scale: f32,
+    /// Optional effect-styled background key; `None` reuses the 4x4 solid `colors.bg` tile.
+    pub bar_bg: Option<BarBgKey>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BgKind {
+    Solid(u32),
+    Styled(BarBgKey),
 }
 
 #[derive(Clone, PartialEq)]
@@ -54,7 +63,7 @@ fn fg_repaint_width(content_changed: bool, title_w: i32, natural_w: i32, drawn_w
 pub struct TitleVisual {
     root: IDCompositionVisual2,
     bg_vis: IDCompositionVisual2,
-    bg_color: Option<u32>,
+    bg_kind: Option<BgKind>,
     fg_vis: IDCompositionVisual2,
     fg_surf: IDCompositionVirtualSurface,
     fg_cap: (i32, i32),
@@ -70,7 +79,7 @@ impl TitleVisual {
             let root = unsafe { dev.dcomp.CreateVisual() }?;
             let bg_vis = unsafe { dev.dcomp.CreateVisual() }?;
             unsafe {
-                bg_vis.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)?;
+                bg_vis.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
                 root.AddVisual(&bg_vis, false, None)?;
             }
             let fg_vis = unsafe { dev.dcomp.CreateVisual() }?;
@@ -84,7 +93,7 @@ impl TitleVisual {
             Ok(TitleVisual {
                 root,
                 bg_vis,
-                bg_color: None,
+                bg_kind: None,
                 fg_vis,
                 fg_surf,
                 fg_cap: (0, 0),
@@ -123,15 +132,22 @@ impl TitleVisual {
             let _ = unsafe { self.root.SetClip2(&empty) };
             return true;
         }
-        self.apply_geometry(lx, ly, bar_w, spec.title_w, h);
-
-        if self.bg_color != Some(spec.colors.bg) {
-            if let Some(tile) = dev.solid(0xFF00_0000 | spec.colors.bg) {
+        let want_bg = match spec.bar_bg {
+            Some(k) => BgKind::Styled(k),
+            None => BgKind::Solid(spec.colors.bg),
+        };
+        if self.bg_kind != Some(want_bg) {
+            let surf = match want_bg {
+                BgKind::Styled(k) => dev.bar_bg(k),
+                BgKind::Solid(rgb) => dev.solid(0xFF00_0000 | rgb),
+            };
+            if let Some(tile) = surf {
                 if unsafe { self.bg_vis.SetContent(&tile) }.is_ok() {
-                    self.bg_color = Some(spec.colors.bg);
+                    self.bg_kind = Some(want_bg);
                 }
             }
         }
+        self.apply_geometry(lx, ly, bar_w, spec.title_w, h);
 
         let fg_rgb = if spec.focused { spec.colors.text } else { spec.colors.dim };
         let want = Painted {
@@ -179,19 +195,26 @@ impl TitleVisual {
     fn apply_geometry(&self, lx: f32, ly: f32, bar_w: i32, title_w: i32, h: i32) {
         let bar_clip = D2D_RECT_F { left: 0.0, top: 0.0, right: bar_w as f32, bottom: h as f32 };
         let fg_clip = D2D_RECT_F { left: 0.0, top: 0.0, right: title_w.max(0).min(self.drawn_w.max(title_w)) as f32, bottom: h as f32 };
-        let scale_mat = Matrix3x2 {
-            M11: bar_w as f32 / SOLID_TEX as f32,
-            M12: 0.0,
-            M21: 0.0,
-            M22: h as f32 / SOLID_TEX as f32,
-            M31: 0.0,
-            M32: 0.0,
+        let (scale_mat, bg_clip) = match self.bg_kind {
+            Some(BgKind::Styled(_)) => {
+                let sx = bar_w as f32 / BAR_W as f32;
+                let sy = h as f32 / BAR_H as f32;
+                (
+                    Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: -sx, M32: 0.0 },
+                    D2D_RECT_F { left: 1.0, top: 0.0, right: (BAR_W + 1) as f32, bottom: BAR_H as f32 },
+                )
+            }
+            _ => (
+                Matrix3x2 { M11: bar_w as f32 / SOLID_TEX as f32, M12: 0.0, M21: 0.0, M22: h as f32 / SOLID_TEX as f32, M31: 0.0, M32: 0.0 },
+                D2D_RECT_F { left: 0.0, top: 0.0, right: SOLID_TEX as f32, bottom: SOLID_TEX as f32 },
+            ),
         };
         unsafe {
             let _ = self.root.SetOffsetX2(lx);
             let _ = self.root.SetOffsetY2(ly);
             let _ = self.root.SetClip2(&bar_clip);
             let _ = self.bg_vis.SetTransform2(&scale_mat);
+            let _ = self.bg_vis.SetClip2(&bg_clip);
             let _ = self.fg_vis.SetClip2(&fg_clip);
         }
     }
@@ -294,6 +317,7 @@ mod tests {
             focused: true,
             colors: crate::theme::current(),
             scale: 1.25,
+            bar_bg: None,
         };
         assert!(tv.update(&mut dev, 2.0, 2.0, &spec));
         assert!(tv.fast_layout(2.0, 2.0, 700, 520, 32));

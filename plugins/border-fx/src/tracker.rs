@@ -80,7 +80,7 @@ impl Tracker {
         if !self.cfg.enabled || !self.cfg.border.effect.animated() { self.vsync.set_anim(false); return; }
         let step = if self.cfg.border.effect == crate::config::Effect::Pulse { 1.0 / 90.0 } else { 1.0 / 150.0 };
         self.anim_phase = (self.anim_phase + step) % 1.0;
-        if self.foreground != 0 && self.facts.get(&self.foreground).is_some_and(|f| f.want_border) {
+        if self.foreground != 0 && self.facts.get(&self.foreground).is_some_and(|f| f.want_border || (f.want_caption && self.cfg.caption.style_titlebar)) {
             self.update(self.foreground as HWND);
         }
     }
