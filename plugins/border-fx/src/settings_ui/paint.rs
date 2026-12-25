@@ -71,6 +71,20 @@ pub fn draw_shapes(cv: &Canvas, w: i32, h: i32, scroll: i32, l: &Layout, s: &Set
                     let _ = cv.fill_round(box2(sb, scroll), sc(9.0), 0xFF00_0000 | fill);
                 }
             }
+            ItemKind::Segments { selected, pills, .. } => {
+                for &(pb, bl) in pills {
+                    let chosen = *selected == bl;
+                    let hovered = hot == Some(&Hit::ButtonLayout(bl));
+                    let fill = if chosen {
+                        if item.dim { theme::mix(c.accent, c.bg, 0.5) } else { c.accent }
+                    } else if hovered {
+                        c.pressed
+                    } else {
+                        c.hover
+                    };
+                    let _ = cv.fill_round(box2(pb, scroll), sc(5.0), 0xFF00_0000 | fill);
+                }
+            }
             #[cfg(feature = "inject")]
             ItemKind::App(app) => {
                 if !app.blocked && hot == Some(&Hit::AppToggle(app.exe.clone())) {
@@ -163,6 +177,14 @@ pub fn draw_text(dc: HDC, w: i32, h: i32, scroll: i32, l: &Layout, s: &Settings,
             ItemKind::Swatches { label, swatches, .. } => {
                 let right = swatches.first().map_or(r.r - ip, |(sb, _)| sb.l - sc(8.0));
                 text(dc, label, rect(r.l + ip, t, right, b), face, sc(13.0), col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+            ItemKind::Segments { label, selected, pills } => {
+                let right = pills.first().map_or(r.r - ip, |(pb, _)| pb.l - sc(6.0));
+                text(dc, label, rect(r.l + ip, t, right, b), face, sc(13.0), col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                for &(pb, bl) in pills {
+                    let pcol = if *selected == bl { 0xFFFFFF } else { col };
+                    text(dc, bl.label(), rect(pb.l, pb.t - scroll, pb.r, pb.b - scroll), face, sc(11.0), pcol, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
             }
             #[cfg(feature = "inject")]
             ItemKind::App(app) => {

@@ -4,6 +4,7 @@
 //! mirrors WinRust's `rust-settings` card aesthetic so the schema and sections fold cleanly into WinRust's future
 //! extension system.
 
+use crate::config::ButtonLayout;
 use crate::settings::{
     ACTIVE_SWATCHES, INACTIVE_SWATCHES, Settings, T_DARK_NATIVE, T_ENABLED, T_FOLLOW_STYLE, T_MAC_ALWAYS,
     T_MAC_COLORED, T_MATCH_APP_COLOR, T_REPLACE_TITLEBARS, T_SKIP_FULLSCREEN, T_VSYNC_PACER,
@@ -36,6 +37,7 @@ pub enum Hit {
     RadiusPlus,
     ActiveColor(u32),
     InactiveColor(u32),
+    ButtonLayout(ButtonLayout),
     #[cfg(feature = "inject")]
     AppToggle(String),
     OpenFile,
@@ -75,6 +77,7 @@ pub enum ItemKind {
     Toggle { idx: usize, switch: BoxI },
     Stepper { label: &'static str, value: u32, unit: &'static str, minus: BoxI, plus: BoxI, is_width: bool },
     Swatches { label: &'static str, selected: u32, swatches: Vec<(BoxI, u32)>, is_active: bool },
+    Segments { label: &'static str, selected: ButtonLayout, pills: Vec<(BoxI, ButtonLayout)> },
     #[cfg(feature = "inject")]
     App(AppRow),
     #[cfg(feature = "inject")]
@@ -177,6 +180,23 @@ pub fn build(w: i32, scale: f32, s: &Settings, live: &LiveInfo) -> Layout {
         items.push(Item { rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h }, kind: ItemKind::Toggle { idx, switch: mk_switch(y) }, dim });
         y += row_h;
     }
+    let pill_h = sc(24.0);
+    let pill_gap = sc(5.0);
+    let pill_w = sc(62.0);
+    let total_pw = ButtonLayout::ALL.len() as i32 * pill_w + (ButtonLayout::ALL.len() as i32 - 1) * pill_gap;
+    let mut px = item_r - total_pw;
+    let pt = y + (row_h - pill_h) / 2;
+    let pills = ButtonLayout::ALL.iter().map(|&bl| {
+        let b = BoxI { l: px, t: pt, r: px + pill_w, b: pt + pill_h };
+        px += pill_w + pill_gap;
+        (b, bl)
+    }).collect();
+    items.push(Item {
+        rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h },
+        kind: ItemKind::Segments { label: "Buttons", selected: s.button_layout, pills },
+        dim: !s.enabled || !s.replace_titlebars,
+    });
+    y += row_h;
     cards.push(CardBox { title: "TITLE BARS & BUTTONS", badge: None, badge_ok: false, header_y: c2_hdr, rect: BoxI { l: card_l, t: c2_top, r: card_r, b: y } });
     y += card_gap;
 
@@ -257,6 +277,7 @@ pub fn hit(l: &Layout, x: i32, y: i32) -> Option<Hit> {
                 .iter()
                 .find(|(b, _)| b.contains(x, y))
                 .map(|(_, rgb)| if *is_active { Hit::ActiveColor(*rgb) } else { Hit::InactiveColor(*rgb) }),
+            ItemKind::Segments { pills, .. } => pills.iter().find(|(b, _)| b.contains(x, y)).map(|(_, bl)| Hit::ButtonLayout(*bl)),
             #[cfg(feature = "inject")]
             ItemKind::App(app) => (!app.blocked).then(|| Hit::AppToggle(app.exe.clone())),
             #[cfg(feature = "inject")]

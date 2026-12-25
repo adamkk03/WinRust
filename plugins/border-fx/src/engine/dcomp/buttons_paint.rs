@@ -40,9 +40,7 @@ fn fill_round(dc: &ID2D1DeviceContext, rect: D2D_RECT_F, radius: f32, argb: u32)
 
 fn draw_windows(dc: &ID2D1DeviceContext, dw: &IDWriteFactory, ox: f32, oy: f32, h: f32, s: &State) -> bool {
     let sc = |v: f32| v * s.scale;
-    let inset_x = sc(4.0).max(2.0);
-    let inset_y = (h * 0.16).max(sc(5.0));
-    let rad = sc(6.0);
+    let (inset_x, inset_y, rad) = buttons_paint::pill_metrics(s, h);
 
     for (i, slot) in s.slots().enumerate() {
         let Some((x0, x1)) = slot else { continue };

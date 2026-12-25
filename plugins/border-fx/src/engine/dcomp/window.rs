@@ -12,6 +12,7 @@ use super::device::Devices;
 use super::ring::RingVisual;
 use super::title::{TitleSpec, TitleVisual};
 use crate::capgeo::Geo;
+use crate::config::ButtonLayout;
 use crate::engine::DecorInput;
 use crate::geometry::Rect;
 use crate::look::Look;
@@ -71,6 +72,9 @@ pub struct Host {
     edge: i32,
     outer_radius: f32,
     inner_radius: f32,
+    /// True in `ButtonLayout::Centered` when border matches title bg: title & buttons expand into top pad so they sit
+    /// optically dead-center between the outer top edge and the menu/client area below.
+    center_top: bool,
     has_border: bool,
     rect: Rect,
     visible: bool,
@@ -92,26 +96,16 @@ impl Host {
             return None;
         }
         let host = windows::Win32::Foundation::HWND(hwnd as _);
-        type Built = (
-            IDCompositionTarget,
-            IDCompositionVisual2,
-            IDCompositionRectangleClip,
-            RingVisual,
-            IDCompositionVisual2,
-            IDCompositionRectangleClip,
-        );
+        type Built = (IDCompositionTarget, IDCompositionVisual2, IDCompositionRectangleClip, RingVisual, IDCompositionVisual2, IDCompositionRectangleClip);
         let make = || -> windows::core::Result<Built> {
             let target = unsafe { dev.dcomp.CreateTargetForHwnd(host, true) }?;
-            let root = unsafe { dev.dcomp.CreateVisual() }?;
-            let outer_clip = unsafe { dev.dcomp.CreateRectangleClip() }?;
+            let (root, outer_clip) = (unsafe { dev.dcomp.CreateVisual() }?, unsafe { dev.dcomp.CreateRectangleClip() }?);
             let ring = RingVisual::new(dev).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-            let caption_root = unsafe { dev.dcomp.CreateVisual() }?;
-            let inner_clip = unsafe { dev.dcomp.CreateRectangleClip() }?;
+            let (caption_root, inner_clip) = (unsafe { dev.dcomp.CreateVisual() }?, unsafe { dev.dcomp.CreateRectangleClip() }?);
             unsafe {
                 root.SetClip(&outer_clip)?;
                 root.AddVisual(ring.visual(), false, None)?;
                 caption_root.SetClip(&inner_clip)?;
-                // Caption (title + buttons) sits ABOVE ring, clipped to the inner hole `[e, e, w - e, h - e]`.
                 root.AddVisual(&caption_root, true, ring.visual())?;
                 target.SetRoot(&root)?;
             }
@@ -121,19 +115,25 @@ impl Host {
             Ok((_target, _root, outer_clip, ring, caption_root, inner_clip)) => Some(Host {
                 hwnd, _target, _root, outer_clip, ring, caption_root, inner_clip,
                 title: None, buttons: None, pad: 0, edge: 0, outer_radius: 0.0, inner_radius: 0.0,
-                has_border: false, rect: Rect::default(), visible: false,
+                center_top: false, has_border: false, rect: Rect::default(), visible: false,
             }),
-            Err(_) => {
-                unsafe { DestroyWindow(hwnd) };
-                None
-            }
+            Err(_) => { unsafe { DestroyWindow(hwnd) }; None }
         }
     }
 
     fn update_clips(&self, w: i32, h: i32) {
         apply_clip(&self.outer_clip, 0.0, 0.0, w as f32, h as f32, self.outer_radius);
         let e = self.edge as f32;
-        apply_clip(&self.inner_clip, e, e, (w as f32 - e).max(e), (h as f32 - e).max(e), self.inner_radius);
+        if self.center_top {
+            apply_clip(&self.inner_clip, e, 0.0, (w as f32 - e).max(e), (h as f32 - e).max(0.0), 0.0);
+        } else {
+            apply_clip(&self.inner_clip, e, e, (w as f32 - e).max(e), (h as f32 - e).max(e), self.inner_radius);
+        }
+    }
+
+    fn effective_geo(&self, g: Geo, host_top: i32) -> Geo {
+        if !self.center_top { return g; }
+        Geo { bar: Rect { top: host_top, ..g.bar }, buttons: Rect { top: host_top, ..g.buttons }, ..g }
     }
 
     /// Full update: positions the single host window with uniform `pad` on all 4 sides and updates ring + caption.
@@ -162,6 +162,8 @@ impl Host {
                 self.edge = look.pad + look.overlap;
                 self.outer_radius = look.outer_radius;
                 self.inner_radius = look.inner_radius;
+                self.center_top = input.caption.button_layout == ButtonLayout::Centered
+                    && (look.argb & 0x00FF_FFFF) == (input.colors.bg & 0x00FF_FFFF);
                 if !self.ring.update(dev, w, h, look) {
                     ok = false;
                 }
@@ -171,13 +173,15 @@ impl Host {
                 self.edge = 0;
                 self.outer_radius = 0.0;
                 self.inner_radius = 0.0;
+                self.center_top = false;
                 self.ring.hide();
             }
         }
         self.update_clips(w, h);
 
         match cap_geo {
-            Some(g) => {
+            Some(raw_g) => {
+                let g = self.effective_geo(raw_g, r.top);
                 if self.title.is_none() {
                     if let Some(t) = TitleVisual::new(dev) {
                         if unsafe { self.caption_root.AddVisual(t.visual(), false, None) }.is_ok() {
@@ -197,36 +201,16 @@ impl Host {
                     }
                 }
                 if let Some(t) = self.title.as_mut() {
-                    let spec = TitleSpec {
-                        bar: g.bar,
-                        title_w: g.title().width(),
-                        text: input.title,
-                        icon: input.icon,
-                        focused: input.focused,
-                        colors: input.colors,
-                        scale: input.scale,
-                    };
-                    let lx = (g.bar.left - r.left) as f32;
-                    let ly = (g.bar.top - r.top) as f32;
-                    if !t.update(dev, lx, ly, &spec) {
-                        ok = false;
-                    }
-                } else {
-                    ok = false;
-                }
+                    let spec = TitleSpec { bar: g.bar, title_w: g.title().width(), text: input.title, icon: input.icon, focused: input.focused, colors: input.colors, scale: input.scale };
+                    if !t.update(dev, (g.bar.left - r.left) as f32, (g.bar.top - r.top) as f32, &spec) { ok = false; }
+                } else { ok = false; }
                 if let Some(b) = self.buttons.as_mut() {
                     b.update(input.hwnd, r.left, r.top, g, input.focused, input.colors, input.scale, input.zoomed, input.disabled, input.caption);
-                } else {
-                    ok = false;
-                }
+                } else { ok = false; }
             }
             None => {
-                if let Some(b) = self.buttons.take() {
-                    let _ = unsafe { self.caption_root.RemoveVisual(b.visual()) };
-                }
-                if let Some(t) = self.title.take() {
-                    let _ = unsafe { self.caption_root.RemoveVisual(t.visual()) };
-                }
+                if let Some(b) = self.buttons.take() { let _ = unsafe { self.caption_root.RemoveVisual(b.visual()) }; }
+                if let Some(t) = self.title.take() { let _ = unsafe { self.caption_root.RemoveVisual(t.visual()) }; }
             }
         }
         ok
@@ -247,7 +231,8 @@ impl Host {
         if w <= 0 || h <= 0 {
             return false;
         }
-        if let Some(g) = cap_geo {
+        if let Some(raw_g) = cap_geo {
+            let g = self.effective_geo(raw_g, r.top);
             let (Some(t), Some(b)) = (self.title.as_mut(), self.buttons.as_mut()) else { return false };
             let lx = (g.bar.left - r.left) as f32;
             let ly = (g.bar.top - r.top) as f32;

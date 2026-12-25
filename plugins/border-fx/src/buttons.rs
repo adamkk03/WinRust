@@ -31,6 +31,7 @@ pub(crate) struct State {
     pub(crate) zoomed: bool,
     pub(crate) disabled: [bool; 3],
     pub(crate) style: crate::config::ButtonStyle,
+    pub(crate) layout: crate::config::ButtonLayout,
     pub(crate) mac_color: crate::config::MacColor,
     pub(crate) mac_colored: bool,
     pub(crate) mac_always: bool,
@@ -110,8 +111,8 @@ pub(crate) fn sync_state(
     cap: crate::config::Caption,
 ) -> (State, bool) {
     let key = hwnd as isize;
-    let (style, mac_color, mac_colored, mac_always) =
-        (cap.button_style, cap.mac_color, cap.mac_colored_buttons, cap.mac_always_colored);
+    let (style, layout, mac_color, mac_colored, mac_always) =
+        (cap.button_style, cap.button_layout, cap.mac_color, cap.mac_colored_buttons, cap.mac_always_colored);
     STATES.with_borrow_mut(|m| {
         let old = m.get(&key).copied();
         let mut s = old.unwrap_or(State {
@@ -123,6 +124,7 @@ pub(crate) fn sync_state(
             zoomed,
             disabled,
             style,
+            layout,
             mac_color,
             mac_colored,
             mac_always,
@@ -138,12 +140,13 @@ pub(crate) fn sync_state(
                 && o.zoomed == zoomed
                 && o.disabled == disabled
                 && o.style == style
+                && o.layout == layout
                 && o.mac_color == mac_color
                 && o.mac_colored == mac_colored
                 && o.mac_always == mac_always
         });
-        (s.owner, s.geo, s.focused, s.colors, s.scale, s.zoomed, s.disabled, s.style, s.mac_color, s.mac_colored, s.mac_always) =
-            (owner, geo, focused, colors, scale, zoomed, disabled, style, mac_color, mac_colored, mac_always);
+        (s.owner, s.geo, s.focused, s.colors, s.scale, s.zoomed, s.disabled, s.style, s.layout, s.mac_color, s.mac_colored, s.mac_always) =
+            (owner, geo, focused, colors, scale, zoomed, disabled, style, layout, mac_color, mac_colored, mac_always);
         m.insert(key, s);
         (s, !looks_same)
     })

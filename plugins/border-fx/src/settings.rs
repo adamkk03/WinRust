@@ -1,6 +1,7 @@
 //! User-facing BorderFX settings, saved in WinRust's flat `key=value` format (`%ProgramData%\WinRust\border-fx.txt`)
 //! so WinRust's future extension system can read and drive the exact same file without migration.
 
+use crate::config::ButtonLayout;
 use std::fmt::Write as _;
 
 /// One on/off setting: its file key, UI section, and accessor pair.
@@ -58,6 +59,7 @@ pub struct Settings {
     pub vsync_pacer: bool,
     pub mac_colored_buttons: bool,
     pub mac_always_colored: bool,
+    pub button_layout: ButtonLayout,
     pub width: u32,
     pub radius: u32,
     /// Optional comma-separated user additions/overrides to the denied exe list (empty = use built-in defaults).
@@ -84,6 +86,7 @@ impl Default for Settings {
             vsync_pacer: true,
             mac_colored_buttons: false,
             mac_always_colored: false,
+            button_layout: ButtonLayout::Classic,
             width: 2,
             radius: 8,
             deny_exe: Vec::new(),
@@ -176,6 +179,7 @@ impl Settings {
                         s.inactive_color = c;
                     }
                 }
+                "button_layout" => s.button_layout = ButtonLayout::parse(v),
                 "deny_exe" => s.deny_exe = parse_exe_list(v),
                 #[cfg(feature = "inject")]
                 "inject_allow_exe" => s.inject_allow_exe = parse_exe_list(v),
@@ -198,6 +202,7 @@ impl Settings {
         let _ = writeln!(out, "radius={}", self.radius);
         let _ = writeln!(out, "active_color={:06X}", self.active_color & 0xFF_FFFF);
         let _ = writeln!(out, "inactive_color={:06X}", self.inactive_color & 0xFF_FFFF);
+        let _ = writeln!(out, "button_layout={}", self.button_layout.name());
         if !self.deny_exe.is_empty() {
             let _ = writeln!(out, "deny_exe={}", self.deny_exe.join(","));
         }
@@ -233,6 +238,7 @@ impl Settings {
         cfg.caption.enabled = self.replace_titlebars;
         cfg.caption.dark_native = self.dark_native;
         cfg.caption.button_style = ButtonStyle::Windows;
+        cfg.caption.button_layout = self.button_layout;
         cfg.caption.mac_colored_buttons = self.mac_colored_buttons;
         cfg.caption.mac_always_colored = self.mac_always_colored;
         let _ = MacColor::Always;
@@ -261,6 +267,7 @@ mod tests {
         s.replace_titlebars = false;
         s.mac_colored_buttons = true;
         s.mac_always_colored = true;
+        s.button_layout = ButtonLayout::Centered;
         s.vsync_pacer = false;
         s.width = 4;
         s.radius = 14;

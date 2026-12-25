@@ -11,46 +11,21 @@
 /// allowed to be unused until then.
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Effect {
-    /// A plain rounded stroke in the active/inactive colour.
-    #[default]
-    Solid,
-    /// A multi-stop gradient stroke.
-    Gradient,
-    /// A soft coloured halo, stronger on the focused window.
-    Glow,
-    /// An offset, blurred drop shadow for depth on flat themes.
-    Shadow,
-    /// A blur-behind glass edge (BETA; reuses the Oxid `rust-glass` path).
-    Glass,
-    /// A slow opacity/width pulse on the focused window only.
-    Pulse,
-    /// An animated hue cycle on focus (opt-in).
-    Rainbow,
-}
+pub enum Effect { #[default] Solid, Gradient, Glow, Shadow, Glass, Pulse, Rainbow }
 
-#[allow(dead_code)] // M2-M4 surface (paint, TOML, share codes); unit-tested already.
+#[allow(dead_code)]
 impl Effect {
     pub fn parse(s: &str) -> Effect {
         match s.trim().to_ascii_lowercase().as_str() {
-            "gradient" => Effect::Gradient,
-            "glow" => Effect::Glow,
-            "shadow" => Effect::Shadow,
-            "glass" => Effect::Glass,
-            "pulse" => Effect::Pulse,
-            "rainbow" => Effect::Rainbow,
+            "gradient" => Effect::Gradient, "glow" => Effect::Glow, "shadow" => Effect::Shadow,
+            "glass" => Effect::Glass, "pulse" => Effect::Pulse, "rainbow" => Effect::Rainbow,
             _ => Effect::Solid,
         }
     }
     pub fn name(self) -> &'static str {
         match self {
-            Effect::Solid => "solid",
-            Effect::Gradient => "gradient",
-            Effect::Glow => "glow",
-            Effect::Shadow => "shadow",
-            Effect::Glass => "glass",
-            Effect::Pulse => "pulse",
-            Effect::Rainbow => "rainbow",
+            Effect::Solid => "solid", Effect::Gradient => "gradient", Effect::Glow => "glow",
+            Effect::Shadow => "shadow", Effect::Glass => "glass", Effect::Pulse => "pulse", Effect::Rainbow => "rainbow",
         }
     }
 }
@@ -100,13 +75,7 @@ impl Default for Border {
 /// so they are allowed to be unused until then.
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum ButtonStyle {
-    /// Windows 11: a glyph, a rounded hover/press fill (red on close).
-    #[default]
-    Windows,
-    /// macOS "traffic lights": three coloured dots (close red, minimize amber, maximize green).
-    Mac,
-}
+pub enum ButtonStyle { #[default] Windows, Mac }
 
 #[allow(dead_code)]
 impl ButtonStyle {
@@ -114,40 +83,48 @@ impl ButtonStyle {
         if s.trim().eq_ignore_ascii_case("mac") { ButtonStyle::Mac } else { ButtonStyle::Windows }
     }
     pub fn name(self) -> &'static str {
-        match self {
-            ButtonStyle::Windows => "windows",
-            ButtonStyle::Mac => "mac",
-        }
+        match self { ButtonStyle::Windows => "windows", ButtonStyle::Mac => "mac" }
     }
 }
 
-/// When the macOS dots show their colour (otherwise they are a neutral grey, like macOS when the window is not focused).
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum MacColor {
-    /// Always coloured.
-    #[default]
-    Always,
-    /// Coloured only while the pointer is over the button group (macOS's own behaviour, roughly).
-    OnHover,
-    /// Never coloured: always the neutral grey dots.
-    Never,
-}
+pub enum MacColor { #[default] Always, OnHover, Never }
 
 #[allow(dead_code)]
 impl MacColor {
     pub fn parse(s: &str) -> MacColor {
         match s.trim().to_ascii_lowercase().as_str() {
-            "hover" | "on_hover" => MacColor::OnHover,
-            "never" => MacColor::Never,
-            _ => MacColor::Always,
+            "hover" | "on_hover" => MacColor::OnHover, "never" => MacColor::Never, _ => MacColor::Always,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self { MacColor::Always => "always", MacColor::OnHover => "hover", MacColor::Never => "never" }
+    }
+}
+
+/// Placement & pill proportions of the caption buttons (switchable live in Settings).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ButtonLayout { #[default] Classic, Centered, Flush, Compact }
+
+impl ButtonLayout {
+    pub const ALL: [ButtonLayout; 4] = [ButtonLayout::Classic, ButtonLayout::Centered, ButtonLayout::Flush, ButtonLayout::Compact];
+    pub fn parse(s: &str) -> ButtonLayout {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "centered" => ButtonLayout::Centered, "flush" => ButtonLayout::Flush, "compact" => ButtonLayout::Compact,
+            _ => ButtonLayout::Classic,
         }
     }
     pub fn name(self) -> &'static str {
         match self {
-            MacColor::Always => "always",
-            MacColor::OnHover => "hover",
-            MacColor::Never => "never",
+            ButtonLayout::Classic => "classic", ButtonLayout::Centered => "centered",
+            ButtonLayout::Flush => "flush", ButtonLayout::Compact => "compact",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ButtonLayout::Classic => "Classic", ButtonLayout::Centered => "Centered",
+            ButtonLayout::Flush => "Flush", ButtonLayout::Compact => "Compact",
         }
     }
 }
@@ -159,13 +136,13 @@ pub struct Caption {
     pub enabled: bool,
     /// Switch standard title bars to Windows' dark mode underneath (what shows while a window is dragged).
     pub dark_native: bool,
-    /// Windows-11 glyph buttons or macOS traffic-light dots. (The Mac dot style is shelved for now; the tray does not
-    /// offer it. Kept for later.)
+    /// Windows-11 glyph buttons or macOS traffic-light dots.
     pub button_style: ButtonStyle,
+    /// Pill proportions & vertical alignment of the caption buttons.
+    pub button_layout: ButtonLayout,
     /// For the macOS dots: when the colour shows.
     pub mac_color: MacColor,
-    /// Keep the Windows button shape and glyph, but fill each with its macOS traffic-light colour (close red,
-    /// minimize amber, maximize green).
+    /// Keep the Windows button shape and glyph, but fill each with its macOS traffic-light colour.
     pub mac_colored_buttons: bool,
     /// When `mac_colored_buttons` is on: colour every button at rest (not only on hover); hover is a shade darker.
     pub mac_always_colored: bool,
@@ -177,6 +154,7 @@ impl Default for Caption {
             enabled: true,
             dark_native: true,
             button_style: ButtonStyle::Windows,
+            button_layout: ButtonLayout::Classic,
             mac_color: MacColor::Always,
             mac_colored_buttons: false,
             mac_always_colored: false,

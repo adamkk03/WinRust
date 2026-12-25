@@ -75,19 +75,40 @@ pub fn paint(dc: HDC, px: &mut [u32], w: i32, h: i32, s: &State) -> bool {
     true
 }
 
+/// Pure pill metrics `(inset_x, inset_y, radius)` for button height `h`, respecting `ButtonLayout` and never
+/// squishing short maximized title bars (`h <= 32 * scale` or `s.zoomed`).
+pub(crate) fn pill_metrics(s: &State, h: f32) -> (f32, f32, f32) {
+    use crate::config::ButtonLayout;
+    let sc = |v: f32| v * s.scale;
+    let short = s.zoomed || h <= sc(32.0);
+    let (ix, iy, rad) = match s.layout {
+        ButtonLayout::Classic | ButtonLayout::Centered => {
+            (sc(4.0).max(2.0), if short { sc(2.0).max(1.0) } else { sc(4.0).max(2.0) }, sc(5.0))
+        }
+        ButtonLayout::Flush => (sc(2.0).max(1.0), sc(2.0).max(1.0), sc(5.0)),
+        ButtonLayout::Compact => (
+            sc(4.0).max(2.0),
+            if short { sc(2.5).max(1.5) } else { (h * 0.16).max(sc(5.0)) },
+            sc(6.0),
+        ),
+    };
+    // Cap radius at 38% of pill height so pills stay sleek rounded rectangles and never collapse into flat ovals.
+    let pill_h = (h - 2.0 * iy).max(4.0);
+    (ix, iy, rad.min(pill_h * 0.38))
+}
+
 /// Windows 11 style: a glyph, with a rounded hover/press fill (red on close). Draws the fills, then the glyphs.
 fn paint_windows(dc: HDC, w: i32, h: i32, s: &State) -> bool {
     let c = s.colors;
     let sc = |v: f32| v * s.scale;
-    let inset_x = sc(4.0).max(2.0);
-    let inset_y = (h as f32 * 0.16).max(sc(5.0));
+    let (inset_x, inset_y, rad) = pill_metrics(s, h as f32);
     let drawn = paint::draw(dc as _, w, h, |cv| {
         cv.clear(0xFF00_0000 | c.bg);
         for (i, slot) in s.slots().enumerate() {
             let Some((x0, x1)) = slot else { continue };
             if let Some(f) = button_fill(s, i) {
                 let pill = Box2 { l: x0 as f32 + inset_x, t: inset_y, r: x1 as f32 - inset_x, b: h as f32 - inset_y };
-                cv.fill_round(pill, sc(6.0), 0xFF00_0000 | f)?;
+                cv.fill_round(pill, rad, 0xFF00_0000 | f)?;
             }
         }
         Some(())

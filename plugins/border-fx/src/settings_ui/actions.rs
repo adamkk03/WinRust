@@ -73,6 +73,7 @@ pub(super) fn apply_hit(s: &mut Settings, hit: Hit) {
             s.inactive_color = rgb;
             s.follow_style = false;
         }
+        Hit::ButtonLayout(bl) => s.button_layout = bl,
         #[cfg(feature = "inject")]
         Hit::AppToggle(exe) => s.toggle_inject_exe(&exe),
         Hit::Reset => *s = Settings::default(),
