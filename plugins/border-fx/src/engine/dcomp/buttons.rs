@@ -247,6 +247,7 @@ mod tests {
             buttons: Rect { left: 423, top: 100, right: 600, bottom: 138 },
             slots: [Some((0, 60)), Some((60, 119)), Some((118, 177))],
             side_inset: 1,
+            group_w: 177,
         };
         b.update(null_mut(), 98, 98, geo, true, crate::theme::current(), 1.25, false, [false; 3], crate::config::Caption::default());
         assert!(b.painted);

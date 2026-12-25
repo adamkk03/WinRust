@@ -9,8 +9,9 @@ use crate::capgeo::{self, Geo};
 use crate::config::Config;
 use crate::engine::{self, DecorEngine, DecorInput};
 use crate::geometry::Rect;
+use crate::sampler::{self, SampleCache};
 use crate::vsync::VsyncPacer;
-use crate::{chrome, geometry, native, rule, sampler, theme, winfacts};
+use crate::{chrome, geometry, native, rule, theme, winfacts};
 use std::collections::HashMap;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, HICON, IsWindow, IsZoomed};
@@ -22,12 +23,9 @@ struct Info {
 
 #[derive(Default)]
 struct Facts {
-    /// Cached title-bar layout + disabled flags and the `(dpi, zoomed)` they were measured at.
     geo: Option<(u32, bool, Option<Geo>, [bool; 3])>,
     icon: Option<HICON>,
     title: Option<String>,
-    /// Cached sampled top-bar colour for custom-chrome apps (Steam, Discord, etc.); `None` = not sampled yet.
-    sampled_color: Option<Option<u32>>,
     native: Option<native::Changed>,
     frame: Rect,
     dpi: u32,
@@ -44,7 +42,7 @@ pub struct Tracker {
     foreground: isize,
     facts: HashMap<isize, Facts>,
     infos: HashMap<isize, Info>,
-    /// Window currently inside `MOVESIZESTART..MOVESIZEEND`, polled at exact DWM vblank by `vsync`.
+    samples: SampleCache,
     dragging: Option<HWND>,
     vsync: VsyncPacer,
     #[cfg(feature = "inject")]
@@ -57,7 +55,8 @@ impl Tracker {
         let win11 = winrust_common::win11();
         Tracker {
             cfg, win11, engine: engine::pick(win11), foreground,
-            facts: HashMap::new(), infos: HashMap::new(), dragging: None, vsync: VsyncPacer::new(),
+            facts: HashMap::new(), infos: HashMap::new(), samples: SampleCache::default(),
+            dragging: None, vsync: VsyncPacer::new(),
             #[cfg(feature = "inject")]
             inject: crate::inject::Manager::new(),
         }
@@ -65,7 +64,7 @@ impl Tracker {
 
     pub fn reload(&mut self) {
         self.cfg = Config::load();
-        for f in self.facts.values_mut() { f.sampled_color = None; }
+        self.samples.clear_all();
         if !self.cfg.vsync_pacer {
             self.dragging = None;
             self.vsync.stop();
@@ -75,6 +74,22 @@ impl Tracker {
         self.update_all();
     }
 
+    /// Runs when the one-shot settle timer fires: samples any foreground custom-chrome window whose delay elapsed.
+    pub fn tick_samples(&mut self) {
+        let (due, next_ms) = self.samples.poll_due(self.foreground);
+        for hwnd in due {
+            if let Some(frame) = geometry::visible_frame(hwnd) {
+                let dpi = winfacts::dpi(hwnd);
+                let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+                self.samples.store(hwnd as isize, sampler::sample_top_color(frame, scale));
+                self.update(hwnd);
+            }
+        }
+        if let Some(ms) = next_ms {
+            self.vsync.arm_sample(ms);
+        }
+    }
+
     #[cfg(feature = "inject")]
     pub fn inject_snapshot(&self) -> (bool, usize, Vec<(String, bool, bool)>) {
         let mut exes: Vec<String> = self.infos.values().map(|i| i.exe.clone()).filter(|e| !e.is_empty()).collect();
@@ -82,8 +97,7 @@ impl Tracker {
         exes.dedup();
         let rows = exes.into_iter().map(|exe| {
             let blocked = crate::inject::protected::is_protected_exe(&exe) || self.cfg.filters.deny_exe.iter().any(|d| d == &exe);
-            let hooked = self.inject.is_exe_hooked(&exe);
-            (exe, hooked, blocked)
+            (exe.clone(), self.inject.is_exe_hooked(&exe), blocked)
         }).collect();
         (crate::inject::injector::dll_available(), self.inject.hooked_count(), rows)
     }
@@ -91,9 +105,7 @@ impl Tracker {
     /// Full re-evaluation of one window (first sight, focus, style, show, restore, DPI/zoom change).
     pub fn update(&mut self, hwnd: HWND) {
         let key = hwnd as isize;
-        if hwnd.is_null() || winfacts::is_own_overlay(hwnd) {
-            return;
-        }
+        if hwnd.is_null() || winfacts::is_own_overlay(hwnd) { return; }
         let facts = winfacts::read(hwnd);
         if !rule::shell_window(&facts, &self.cfg) {
             self.hide(hwnd);
@@ -109,10 +121,7 @@ impl Tracker {
             self.inject.ensure(hwnd, &info.exe);
         }
         let drivable = info.drivable;
-        let Some(frame) = geometry::visible_frame(hwnd) else {
-            self.hide(hwnd);
-            return;
-        };
+        let Some(frame) = geometry::visible_frame(hwnd) else { self.hide(hwnd); return; };
         self.apply_frame(hwnd, key, frame, &facts, drivable);
     }
 
@@ -152,12 +161,9 @@ impl Tracker {
         if let Some(frame) = geometry::visible_frame(hwnd) { self.fast_track(hwnd, frame); }
     }
 
-    /// The injected fast path: the hook DLL delivered `frame` synchronously inside the app's resize loop.
     #[cfg(feature = "inject")]
     pub fn inject_frame(&mut self, hwnd: HWND, frame: Rect) {
-        if !self.infos.contains_key(&(hwnd as isize)) || !self.cfg.enabled || !self.inject.is_hooked(hwnd) {
-            return;
-        }
+        if !self.infos.contains_key(&(hwnd as isize)) || !self.cfg.enabled || !self.inject.is_hooked(hwnd) { return; }
         self.fast_track(hwnd, frame);
     }
 
@@ -168,7 +174,6 @@ impl Tracker {
         }
     }
 
-    /// Zero-IPC move/resize fast path shared by `on_location`, `tick_drag`, and `inject_frame`.
     fn fast_track(&mut self, hwnd: HWND, frame: Rect) {
         let key = hwnd as isize;
         if !self.facts.get(&key).is_some_and(|f| f.active) {
@@ -176,9 +181,7 @@ impl Tracker {
             return;
         }
         let f = self.facts.get_mut(&key).unwrap();
-        if frame == f.frame {
-            return;
-        }
+        if frame == f.frame { return; }
         let zoomed = unsafe { IsZoomed(hwnd) } != 0;
         let dpi = winfacts::dpi(hwnd);
         if zoomed != f.zoomed || dpi != f.dpi || (self.cfg.filters.skip_fullscreen && !zoomed && geometry::is_fullscreen_rect(hwnd, frame)) {
@@ -206,12 +209,11 @@ impl Tracker {
         let colors = theme::current();
 
         let mut border = self.cfg.border;
-        if border.follow_style {
-            (border.active, border.inactive) = (colors.bg, colors.bg);
-        }
+        if border.follow_style { (border.active, border.inactive) = (colors.bg, colors.bg); }
         let want_border = self.cfg.enabled && rule::ring(facts);
 
         let f = self.facts.entry(key).or_default();
+        let was_active = f.active;
         let (geo, disabled) = match f.geo {
             Some((d, z, g, dis)) if d == dpi && z == facts.maximized => (g.map(|g| g.for_frame(frame)), dis),
             _ => chrome::inputs(hwnd, frame, scale, facts.maximized).map_or((None, [false; 3]), |(i, dis)| (capgeo::geo(&i), dis)),
@@ -220,17 +222,14 @@ impl Tracker {
         let icon = *f.icon.get_or_insert_with(|| chrome::icon(hwnd));
         let title = f.title.get_or_insert_with(|| chrome::title(hwnd)).clone();
         let want_caption = geo.is_some() && self.cfg.caption.enabled && !self.win11 && drivable;
-        // For custom-chrome apps (!want_caption, e.g. Steam, Discord, Chrome, VS Code), sample the app's own top-bar
-        // colour once while unobstructed in the foreground so the border matches the app automatically.
-        if !want_caption && border.match_app_color && border.follow_style {
-            let sampled = match f.sampled_color {
-                Some(c) => c,
-                None if focused => *f.sampled_color.insert(sampler::sample_top_color(frame, scale)),
-                None => None,
-            };
-            if let Some(rgb) = sampled { (border.active, border.inactive) = (rgb, rgb); }
-        }
         (f.frame, f.dpi, f.zoomed, f.want_border, f.want_caption, f.active) = (frame, dpi, facts.maximized, want_border, want_caption, want_border || want_caption);
+
+        if !want_caption && border.match_app_color && border.follow_style {
+            let vsync = &self.vsync;
+            if let Some(rgb) = self.samples.resolve(key, focused, was_active, |ms| vsync.arm_sample(ms)) {
+                (border.active, border.inactive) = (rgb, rgb);
+            }
+        }
 
         self.engine.apply(&DecorInput {
             hwnd, frame, scale, dpi, focused, zoomed: facts.maximized, win11: self.win11, border, want_border,
@@ -266,15 +265,19 @@ impl Tracker {
 
     pub fn hide(&mut self, hwnd: HWND) {
         self.stop_drag_if(hwnd);
-        if let Some(f) = self.facts.get_mut(&(hwnd as isize)) { f.active = false; }
+        let key = hwnd as isize;
+        if let Some(f) = self.facts.get_mut(&key) { f.active = false; }
+        self.samples.on_hide(key);
         self.engine.remove(hwnd);
     }
 
     pub fn remove(&mut self, hwnd: HWND) {
         self.stop_drag_if(hwnd);
+        let key = hwnd as isize;
         self.engine.forget(hwnd);
-        self.facts.remove(&(hwnd as isize));
-        self.infos.remove(&(hwnd as isize));
+        self.facts.remove(&key);
+        self.infos.remove(&key);
+        self.samples.remove(key);
         #[cfg(feature = "inject")]
         self.inject.forget_dead();
     }
@@ -284,9 +287,7 @@ impl Drop for Tracker {
     fn drop(&mut self) {
         self.vsync.stop();
         for (&k, f) in &self.facts {
-            if let Some(c) = f.native {
-                native::restore(k as HWND, c);
-            }
+            if let Some(c) = f.native { native::restore(k as HWND, c); }
         }
     }
 }

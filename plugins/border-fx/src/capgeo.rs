@@ -24,14 +24,17 @@ pub struct Inputs {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Geo {
-    /// The title bar, screen px: flush on maximized windows, or 1 px inset on left/right (overlapping border) when normal.
+    /// The title bar, screen px: flush on maximized windows, or 1 px inset on top/left/right (inside border overlap) when bordered.
     pub bar: Rect,
     /// The right part of the bar that holds the caption buttons, screen px.
     pub buttons: Rect,
     /// Each button's x range relative to `buttons.left`, in the order minimize, maximize, close.
     pub slots: [Option<(i32, i32)>; 3],
-    /// Side inset from `frame.left`/`frame.right` (1 when bordered, 0 when maximized).
+    /// Side/top inset from `frame` (1 when bordered, 0 when maximized).
     pub side_inset: i32,
+    /// Original measured total width of the button group, preserved across thin-then-wide resizes so buttons never
+    /// stay permanently truncated after shrinking a window narrow.
+    pub group_w: i32,
 }
 
 impl Geo {
@@ -48,11 +51,11 @@ impl Geo {
     /// Recomputes the title bar for a new frame arithmetically without sending `WM_GETTITLEBARINFOEX`.
     pub fn for_frame(&self, frame: Rect) -> Geo {
         let s = self.side_inset;
-        let dy = frame.top - self.bar.top;
-        let group_w = self.bar.right - self.buttons.left;
-        let bar = Rect { left: frame.left + s, top: frame.top, right: frame.right - s, bottom: self.bar.bottom + dy };
-        let buttons = Rect { left: (bar.right - group_w).max(bar.left), ..bar };
-        Geo { bar, buttons, slots: self.slots, side_inset: s }
+        let top = frame.top + s;
+        let dy = top - self.bar.top;
+        let bar = Rect { left: frame.left + s, top, right: frame.right - s, bottom: self.bar.bottom + dy };
+        let buttons = Rect { left: (bar.right - self.group_w).max(bar.left), ..bar };
+        Geo { bar, buttons, slots: self.slots, side_inset: s, group_w: self.group_w }
     }
 }
 
@@ -63,7 +66,7 @@ pub fn geo(i: &Inputs) -> Option<Geo> {
         return None;
     }
     let side = if i.maximized { 0 } else { 1 };
-    let top = i.frame.top;
+    let top = i.frame.top + side;
     let bottom = i.menu_top.unwrap_or(i.client_top);
     let h = (bottom - top) as f32;
     if h < MIN_HEIGHT * i.scale || h > MAX_HEIGHT * i.scale {
@@ -77,8 +80,9 @@ pub fn geo(i: &Inputs) -> Option<Geo> {
     }
     let left = [min, max, close].iter().filter(|r| !r.is_empty()).map(|r| r.left).min()?.max(bar.left);
     let buttons = Rect { left, ..bar };
+    let group_w = (bar.right - left).max(1);
     let slot = |r: Rect| (!r.is_empty()).then(|| (r.left.max(left) - left, r.right.min(bar.right) - left));
-    Some(Geo { bar, buttons, slots: [slot(min), slot(max), slot(close)], side_inset: side })
+    Some(Geo { bar, buttons, slots: [slot(min), slot(max), slot(close)], side_inset: side, group_w })
 }
 
 #[cfg(test)]
@@ -104,13 +108,24 @@ mod tests {
     #[test]
     fn a_standard_title_bar_is_found_with_its_buttons() {
         let g = geo(&winforms()).unwrap();
-        assert_eq!(g.bar, r(385, 250, 1165, 289));
-        assert_eq!(g.buttons, r(988, 250, 1165, 289));
+        assert_eq!(g.bar, r(385, 251, 1165, 289));
+        assert_eq!(g.buttons, r(988, 251, 1165, 289));
+        assert_eq!(g.group_w, 177);
         assert_eq!(g.slots, [Some((0, 60)), Some((60, 119)), Some((118, 177))]);
-        assert_eq!(g.title(), r(385, 250, 988, 289));
+        assert_eq!(g.title(), r(385, 251, 988, 289));
         assert_eq!(g.slot_at(10), Some(0));
         assert_eq!(g.slot_at(130), Some(2));
         assert_eq!(g.slot_at(500), None);
+    }
+
+    #[test]
+    fn shrinking_very_thin_and_growing_back_restores_full_buttons() {
+        let g = geo(&winforms()).unwrap();
+        let thin = g.for_frame(r(384, 250, 480, 691)); // bar width 94 < group_w 177
+        assert_eq!(thin.buttons.width(), 94);
+        assert_eq!(thin.group_w, 177, "original group_w preserved");
+        let back = thin.for_frame(r(384, 250, 1166, 691));
+        assert_eq!(back.buttons, g.buttons, "buttons restore full width when widened back");
     }
 
     #[test]
@@ -159,12 +174,11 @@ mod tests {
     #[test]
     fn for_frame_keeps_the_buttons_at_the_right_edge_without_requerying() {
         let g = geo(&winforms()).unwrap();
-        let group_w = g.bar.right - g.buttons.left;
         let wider = g.for_frame(r(384, 250, 1366, 791));
         assert_eq!(wider.bar.top, g.bar.top);
         assert_eq!(wider.bar.bottom, g.bar.bottom);
         assert_eq!(wider.bar.right, 1365);
-        assert_eq!(wider.bar.right - wider.buttons.left, group_w);
+        assert_eq!(wider.bar.right - wider.buttons.left, g.group_w);
         assert_eq!(wider.slots, g.slots);
     }
 
@@ -173,6 +187,6 @@ mod tests {
         let g = geo(&winforms()).unwrap();
         let moved = g.for_frame(r(484, 350, 1266, 791));
         assert_eq!(moved.bar.left, 485);
-        assert_eq!(moved.bar.top, 350);
+        assert_eq!(moved.bar.top, 351);
     }
 }

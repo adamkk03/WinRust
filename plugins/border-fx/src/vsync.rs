@@ -14,10 +14,12 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, PostMessageW, RegisterClassW, WM_APP, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, KillTimer, PostMessageW, RegisterClassW, SetTimer,
+    WM_APP, WM_TIMER, WNDCLASSW,
 };
 
 const WM_VSYNC: u32 = WM_APP + 0x42;
+const SAMPLE_TIMER_ID: usize = 7;
 
 struct Shared {
     state: Mutex<(bool, bool)>, // (active, stop)
@@ -46,6 +48,11 @@ fn class() -> *const u16 {
 extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_VSYNC {
         crate::hook::with_tracker(|t| t.tick_drag());
+        return 0;
+    }
+    if msg == WM_TIMER && wparam == SAMPLE_TIMER_ID {
+        unsafe { KillTimer(hwnd, SAMPLE_TIMER_ID) };
+        crate::hook::with_tracker(|t| t.tick_samples());
         return 0;
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -93,6 +100,14 @@ impl VsyncPacer {
     /// Called by `Tracker::tick_drag` at the start of each tick so the next vblank can post again.
     pub fn ack(&self) {
         self.shared.pending.store(false, Ordering::Release);
+    }
+
+    /// Arms a one-shot Win32 timer on the UI thread to sample newly-shown/focused custom-chrome apps after their
+    /// window animation / CEF first-paint settles (0% CPU once fired).
+    pub fn arm_sample(&self, delay_ms: u32) {
+        if !self.hwnd.is_null() {
+            unsafe { SetTimer(self.hwnd, SAMPLE_TIMER_ID, delay_ms.max(50), None) };
+        }
     }
 }
 

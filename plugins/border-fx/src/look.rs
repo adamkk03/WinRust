@@ -1,25 +1,29 @@
 //! The border's shape in physical pixels for one window: pure arithmetic from the config, the window's DPI and the
 //! Windows version, kept free of Windows calls so it is tested on any host.
 //!
-//! Both Windows 10 and Windows 11 get concentric outer + inner rounded corners: the opaque ring masks the sharp 1-2 px
-//! corner tips of a Windows 10 window so even Win10 windows get crisp Win11-style rounded inner corners.
+//! On Windows 10, a window's native corners are square at `(pad, pad)` inside our padded host. For our outer rounded
+//! arc of radius `R` to stay completely outside that square corner (zero poke-through!), geometry requires
+//! `sqrt(2) * (R - pad) <= R`, i.e. `R <= pad * 3.41`. Concentric `inner_radius` then rounds the inner edge cleanly.
 
 use crate::config::Border;
 
 /// Windows 11 rounds top-level windows to 8 logical px.
 const WIN11_RADIUS: f32 = 8.0;
-/// Cap on inner-corner rounding on Windows 10 (logical px) so high outer radii never bite into corner UI controls.
+/// Exact geometric limit `1 / (1 - 1/sqrt(2)) = 3.4142` using `pad` (not `pad + overlap`) so the square Win10 window
+/// corner at `(pad, pad)` NEVER pokes outside the rounded outer arc.
+const SQUARE_CORNER_LIMIT: f32 = 3.41;
+/// Cap on inner-corner rounding on Windows 10 (logical px) so thick borders never bite into corner UI controls.
 const MAX_WIN10_INNER: f32 = 10.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Look {
-    /// How far the overlay reaches outside the window's visible frame (left, right, bottom; top = 0 when caption replaced), px.
+    /// How far the overlay reaches outside the window's visible frame on all 4 sides, px.
     pub pad: i32,
     /// How far the ring reaches into the frame, px.
     pub overlap: i32,
     /// Corner radius of the ring's outer edge, px.
     pub outer_radius: f32,
-    /// Corner radius of the ring's inner edge, px (concentric with outer_radius for crisp rounded inner corners).
+    /// Corner radius of the ring's inner edge, px (concentric with outer_radius).
     pub inner_radius: f32,
     /// 0xAARRGGBB.
     pub argb: u32,
@@ -38,9 +42,10 @@ pub fn look(b: &Border, dpi: u32, win11: bool, focused: bool) -> Look {
         let inner = (WIN11_RADIUS * scale - overlap as f32).max(0.0);
         (inner, inner + edge)
     } else {
-        // Concentric inner rounding on Windows 10 too: masks the sharp corner tips without clipping controls.
-        let inner = (wanted - edge).clamp(0.0, MAX_WIN10_INNER * scale);
-        (inner, if inner > 0.0 { inner + edge } else { wanted })
+        // Clamp outer_radius against `pad` (NOT `edge`) so the square Win10 corner at (pad, pad) never shows outside.
+        let outer = wanted.min(pad as f32 * SQUARE_CORNER_LIMIT);
+        let inner = (outer - edge).clamp(0.0, MAX_WIN10_INNER * scale);
+        (inner, outer)
     };
     let rgb = if focused { b.active } else { b.inactive };
     Look { pad, overlap, outer_radius, inner_radius, argb: 0xFF00_0000 | (rgb & 0x00FF_FFFF) }
@@ -51,11 +56,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows10_default_has_concentric_outer_and_inner_rounding() {
+    fn windows10_default_covers_square_corner_with_concentric_inner_rounding() {
         let l = look(&Border::default(), 96, false, true);
         assert_eq!((l.pad, l.overlap), (2, 1));
-        assert_eq!(l.outer_radius, 8.0);
-        assert_eq!(l.inner_radius, 5.0);
+        assert!(l.outer_radius <= 2.0 * 3.4142, "outer {} must cover (2,2)", l.outer_radius);
+        assert!(2f32.sqrt() * (l.outer_radius - l.pad as f32) <= l.outer_radius);
+        assert!((l.outer_radius - l.inner_radius - 3.0).abs() < 1e-4, "concentric ring thickness");
     }
 
     #[test]
@@ -68,11 +74,13 @@ mod tests {
     }
 
     #[test]
-    fn a_big_radius_caps_inner_rounding_so_controls_stay_safe() {
-        let b = Border { radius: 40.0, ..Border::default() };
-        let l = look(&b, 96, false, true);
-        assert_eq!(l.inner_radius, MAX_WIN10_INNER);
-        assert_eq!(l.outer_radius, MAX_WIN10_INNER + 3.0);
+    fn a_big_radius_never_exposes_square_window_corners_on_win10() {
+        for width in [1.0, 2.0, 4.0, 6.0] {
+            let b = Border { width, radius: 20.0, ..Border::default() };
+            let l = look(&b, 96, false, true);
+            let dist = 2f32.sqrt() * (l.outer_radius - l.pad as f32);
+            assert!(dist <= l.outer_radius + 1e-4, "width={width}: square corner pokes out (dist={dist}, r={})", l.outer_radius);
+        }
     }
 
     #[test]

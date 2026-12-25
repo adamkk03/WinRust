@@ -8,14 +8,97 @@
 //! window so move/resize costs zero CPU.
 
 use crate::geometry::Rect;
+use std::collections::HashMap;
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GdiFlush, GetDC, ReleaseDC, SRCCOPY, SelectObject,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
 const SAMPLES: usize = 11;
 const CLUSTER_DIST: i32 = 20;
+const DELAY_RESTORE: Duration = Duration::from_millis(450);
+const DELAY_FOCUS: Duration = Duration::from_millis(160);
+
+#[derive(Default)]
+struct Entry {
+    color: Option<Option<u32>>,
+    due: Option<Instant>,
+    recently_shown: bool,
+}
+
+/// Per-HWND delayed colour cache: defers sampling until a newly-shown/focused app finishes fading in and painting so
+/// tray restores (e.g. Steam) never sample the desktop wallpaper behind them.
+#[derive(Default)]
+pub struct SampleCache {
+    map: HashMap<isize, Entry>,
+}
+
+impl SampleCache {
+    /// Returns the cached colour for `key`, or schedules a settle timer if `focused` and not sampled yet.
+    pub fn resolve(&mut self, key: isize, focused: bool, active: bool, arm: impl FnOnce(u32)) -> Option<u32> {
+        let e = self.map.entry(key).or_default();
+        match e.color {
+            Some(c) => c,
+            None if focused => {
+                if e.due.is_none() {
+                    let delay = if e.recently_shown || !active { DELAY_RESTORE } else { DELAY_FOCUS };
+                    e.due = Some(Instant::now() + delay);
+                    arm(delay.as_millis() as u32);
+                }
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Collects foreground visible windows whose settle delay elapsed and returns `(due_hwnds, next_timer_ms)`.
+    pub fn poll_due(&mut self, foreground: isize) -> (Vec<HWND>, Option<u32>) {
+        let now = Instant::now();
+        let mut next_ms: Option<u32> = None;
+        let mut due = Vec::new();
+        for (&k, e) in &mut self.map {
+            let Some(t) = e.due else { continue };
+            if t <= now {
+                e.due = None;
+                if k == foreground && unsafe { IsWindowVisible(k as HWND) } != 0 {
+                    due.push(k as HWND);
+                }
+            } else {
+                let rem = (t - now).as_millis().min(2000) as u32;
+                next_ms = Some(next_ms.map_or(rem, |m| m.min(rem)));
+            }
+        }
+        (due, next_ms)
+    }
+
+    pub fn store(&mut self, key: isize, color: Option<u32>) {
+        let e = self.map.entry(key).or_default();
+        e.color = Some(color);
+        e.recently_shown = false;
+    }
+
+    pub fn on_hide(&mut self, key: isize) {
+        let e = self.map.entry(key).or_default();
+        e.color = None;
+        e.due = None;
+        e.recently_shown = true;
+    }
+
+    pub fn remove(&mut self, key: isize) {
+        self.map.remove(&key);
+    }
+
+    pub fn clear_all(&mut self) {
+        for e in self.map.values_mut() {
+            e.color = None;
+            e.due = None;
+        }
+    }
+}
 
 /// Samples the dominant top-bar chrome colour (`0xRRGGBB`) of an unobstructed foreground window at `frame`.
 /// Returns `None` if the window is too narrow or the top edge has no dominant uniform colour (e.g. a video/photo).
