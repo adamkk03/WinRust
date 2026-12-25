@@ -46,7 +46,7 @@ pub fn compute(
     let gap = sc(m.spacing as f32);
 
     // Pure Native flush mode: exact native slot rectangles edge-to-edge (border sits on top, rounding close's corner).
-    if native && m.width == 0 && m.spacing == 0 {
+    if native && m.width == 0 && m.spacing == 0 && m.margin == 0 {
         let mut rects = [None; 3];
         for (i, slot) in slots.iter().enumerate() {
             if let Some((x0, x1)) = *slot {
@@ -62,13 +62,7 @@ pub fn compute(
     if count == 0 || w <= 0.0 || h <= 0.0 {
         return BtnLayout { rects: [None; 3], catcher_dx: 0 };
     }
-    let rm = if native {
-        (gap * 0.5).max(if m.width > 0 { sc(2.0) } else { 0.0 })
-    } else if zoomed {
-        sc(4.0).max(2.0)
-    } else {
-        top.clamp(sc(4.0).max(2.0), sc(10.0))
-    };
+    let rm = sc(m.margin as f32);
     let gaps = gap * (count.saturating_sub(1) as f32);
     let avail = (w - rm - gaps).max(count as f32 * 4.0);
     let max_bw = (avail / count as f32).max(4.0);
@@ -164,8 +158,18 @@ mod tests {
     }
 
     #[test]
+    fn right_margin_is_independent_of_button_height() {
+        let a = ButtonMetrics { width: 28, height: 16, spacing: 6, radius: 6, margin: 10 };
+        let b = ButtonMetrics { height: 28, ..a };
+        let la = compute(THREE, 138.0, 34.0, 1.0, false, ButtonLayout::Centered, a);
+        let lb = compute(THREE, 138.0, 34.0, 1.0, false, ButtonLayout::Centered, b);
+        assert_eq!(138.0 - la.rects[2].unwrap().r, 10.0);
+        assert_eq!(138.0 - lb.rects[2].unwrap().r, 10.0, "right margin does not shrink when height grows");
+    }
+
+    #[test]
     fn narrow_strip_clamps_width_without_overflowing_left_edge() {
-        let m = ButtonMetrics { width: 48, height: 22, spacing: 10, radius: 8 };
+        let m = ButtonMetrics { width: 48, height: 22, spacing: 10, radius: 8, margin: 6 };
         let bl = compute(THREE, 70.0, 30.0, 1.0, false, ButtonLayout::Classic, m);
         assert!(bl.rects[0].unwrap().l >= 0.0);
         assert!(bl.rects[2].unwrap().r <= 70.0);

@@ -6,6 +6,7 @@ mod buttons;
 mod buttons_paint;
 mod device;
 mod ring;
+mod ring_paint;
 mod text;
 mod title;
 mod window;
@@ -45,7 +46,9 @@ impl DecorEngine for DCompEngine {
                 }
             }
             if let Some(h) = self.hosts.get_mut(&key) {
-                let border = input.want_border.then(|| look::look(&input.border, input.dpi, input.win11, input.focused));
+                let border = input.want_border.then(|| {
+                    look::look_with(&input.border, input.dpi, input.win11, input.focused, input.colors.bg, input.anim_phase)
+                });
                 let _ = h.place(&mut self.dev, input, border, cap_geo);
             }
         } else {

@@ -59,6 +59,8 @@ pub struct DecorInput<'a> {
     pub icon: HICON,
     /// The WinRust palette.
     pub colors: Colors,
+    /// Animation phase in `0.0..1.0` for `Effect::Pulse` / `Effect::Rainbow` (0.0 for static effects).
+    pub anim_phase: f32,
 }
 
 /// Renders and keeps BorderFX's decor on windows. One engine instance serves every window; it holds the per-window

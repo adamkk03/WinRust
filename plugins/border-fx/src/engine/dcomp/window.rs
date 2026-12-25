@@ -69,6 +69,7 @@ pub struct Host {
     title: Option<TitleVisual>,
     buttons: Option<ButtonsVisual>,
     pad: i32,
+    halo: i32,
     edge: i32,
     outer_radius: f32,
     inner_radius: f32,
@@ -117,7 +118,7 @@ impl Host {
         match make() {
             Ok((_target, root, outer_clip, ring, caption_root, inner_clip)) => Some(Host {
                 hwnd, _target, root, outer_clip, ring, caption_root, inner_clip,
-                title: None, buttons: None, pad: 0, edge: 0, outer_radius: 0.0, inner_radius: 0.0,
+                title: None, buttons: None, pad: 0, halo: 0, edge: 0, outer_radius: 0.0, inner_radius: 0.0,
                 center_top: false, border_on_top: false, has_border: false, rect: Rect::default(), visible: false,
             }),
             Err(_) => { unsafe { DestroyWindow(hwnd) }; None }
@@ -134,11 +135,12 @@ impl Host {
     }
 
     fn update_clips(&self, w: i32, h: i32) {
-        apply_clip(&self.outer_clip, 0.0, 0.0, w as f32, h as f32, self.outer_radius);
-        let e = self.edge as f32;
+        // When a soft outer halo (Glow/Shadow/Glass) is active, let the halo fade naturally inside [0..w, 0..h].
+        apply_clip(&self.outer_clip, 0.0, 0.0, w as f32, h as f32, if self.halo > 0 { 0.0 } else { self.outer_radius });
+        let (e, hl) = (self.edge as f32, self.halo as f32);
         let (r, b) = ((w as f32 - e).max(e), (h as f32 - e).max(0.0));
         if self.center_top {
-            apply_clip(&self.inner_clip, e, 0.0, r, b, 0.0);
+            apply_clip(&self.inner_clip, e, hl, r, b.max(hl), if self.halo > 0 { self.outer_radius } else { 0.0 });
         } else {
             // In border-on-top mode, ring masks the inner corner with its own anti-aliased curve (zero seam).
             apply_clip(&self.inner_clip, e, e, r, b.max(e), if self.border_on_top { 0.0 } else { self.inner_radius });
@@ -147,12 +149,13 @@ impl Host {
 
     fn effective_geo(&self, g: Geo, host_top: i32) -> Geo {
         if !self.center_top { return g; }
-        Geo { bar: Rect { top: host_top, ..g.bar }, buttons: Rect { top: host_top, ..g.buttons }, ..g }
+        let top = host_top + self.halo;
+        Geo { bar: Rect { top, ..g.bar }, buttons: Rect { top, ..g.buttons }, ..g }
     }
 
-    /// Full update: positions the single host window with uniform `pad` on all 4 sides and updates ring + caption.
+    /// Full update: positions the single host window with uniform `total_pad` on all 4 sides and updates ring + caption.
     pub fn place(&mut self, dev: &mut Devices, input: &DecorInput, border: Option<Look>, cap_geo: Option<Geo>) -> bool {
-        let pad = border.map_or(0, |l| l.pad);
+        let pad = border.map_or(0, |l| l.total_pad());
         let r = Rect {
             left: input.frame.left - pad,
             top: input.frame.top - pad,
@@ -170,15 +173,16 @@ impl Host {
         let (mut ok, mut on_top) = (true, false);
         match border {
             Some(look) => {
-                (self.has_border, self.edge, self.outer_radius, self.inner_radius) =
-                    (true, look.pad + look.overlap, look.outer_radius, look.inner_radius);
+                (self.has_border, self.halo, self.edge, self.outer_radius, self.inner_radius) =
+                    (true, look.halo, look.total_edge(), look.outer_radius, look.inner_radius);
                 on_top = input.caption.button_layout == ButtonLayout::Native;
                 self.center_top = input.caption.button_layout == ButtonLayout::Centered
+                    && look.effect == crate::config::Effect::Solid
                     && (look.argb & 0x00FF_FFFF) == (input.colors.bg & 0x00FF_FFFF);
                 if !self.ring.update(dev, w, h, look) { ok = false; }
             }
             None => {
-                (self.has_border, self.edge, self.outer_radius, self.inner_radius, self.center_top) = (false, 0, 0.0, 0.0, false);
+                (self.has_border, self.halo, self.edge, self.outer_radius, self.inner_radius, self.center_top) = (false, 0, 0, 0.0, 0.0, false);
                 self.ring.hide();
             }
         }

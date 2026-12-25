@@ -9,12 +9,13 @@
 /// The non-`Solid` variants and the `parse`/`name` helpers are the config/theme surface that M2-M4
 /// consume (Direct2D paint, TOML parsing, share codes); M1 only constructs the default, so they are
 /// allowed to be unused until then.
-#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Effect { #[default] Solid, Gradient, Glow, Shadow, Glass, Pulse, Rainbow }
 
-#[allow(dead_code)]
 impl Effect {
+    pub const ALL: [Effect; 7] = [
+        Effect::Solid, Effect::Gradient, Effect::Glow, Effect::Shadow, Effect::Glass, Effect::Pulse, Effect::Rainbow,
+    ];
     pub fn parse(s: &str) -> Effect {
         match s.trim().to_ascii_lowercase().as_str() {
             "gradient" => Effect::Gradient, "glow" => Effect::Glow, "shadow" => Effect::Shadow,
@@ -28,6 +29,15 @@ impl Effect {
             Effect::Shadow => "shadow", Effect::Glass => "glass", Effect::Pulse => "pulse", Effect::Rainbow => "rainbow",
         }
     }
+    pub fn label(self) -> &'static str {
+        match self {
+            Effect::Solid => "Solid", Effect::Gradient => "Gradient", Effect::Glow => "Glow",
+            Effect::Shadow => "Shadow", Effect::Glass => "Glass", Effect::Pulse => "Pulse", Effect::Rainbow => "Rainbow",
+        }
+    }
+    pub fn animated(self) -> bool {
+        matches!(self, Effect::Pulse | Effect::Rainbow)
+    }
 }
 
 /// The painted look of the border.
@@ -38,13 +48,19 @@ pub struct Border {
     pub radius: f32,
     /// Stroke width in logical px.
     pub width: f32,
-    /// 0xRRGGBB of the border on the focused window.
+    /// 0xRRGGBB primary border colour on the focused window.
     pub active: u32,
-    /// 0xRRGGBB of the border on background windows.
+    /// 0xRRGGBB secondary colour for Gradient / Glow / Glass / Pulse.
+    pub secondary: u32,
+    /// 0xRRGGBB border colour on background windows.
     pub inactive: u32,
-    /// Glow/shadow blur radius in logical px (used by Glow/Shadow/Glass).
+    /// Gradient angle in degrees (default 135 = top-left to bottom-right).
+    pub angle: f32,
+    /// Use WinRust's 4-corner `rust-settings` Aurora palette for Gradient / Glass / Glow.
+    pub aurora: bool,
+    /// Glow/shadow halo radius in logical px.
     pub blur: f32,
-    /// Glow/shadow strength 0.0..=1.0.
+    /// Glow/shadow/glass strength 0.0..=1.0.
     pub strength: f32,
     /// Take `active` / `inactive` from the WinRust style (its accent and line colours) instead of the two values above.
     pub follow_style: bool,
@@ -56,15 +72,9 @@ pub struct Border {
 impl Default for Border {
     fn default() -> Self {
         Border {
-            effect: Effect::Solid,
-            radius: 8.0,
-            width: 2.0,
-            active: 0x161618,
-            inactive: 0x161618,
-            blur: 14.0,
-            strength: 0.8,
-            follow_style: true,
-            match_app_color: true,
+            effect: Effect::Solid, radius: 8.0, width: 2.0, active: 0x161618, secondary: 0x8B5CF6,
+            inactive: 0x161618, angle: 135.0, aurora: false, blur: 14.0, strength: 0.8,
+            follow_style: true, match_app_color: true,
         }
     }
 }
@@ -109,18 +119,9 @@ pub enum ButtonLayout { Native, #[default] Centered, Classic, Compact }
 
 /// User-tunable caption button dimensions (logical px; `0` width/height = auto-fit).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ButtonMetrics {
-    pub width: u32,
-    pub height: u32,
-    pub spacing: u32,
-    pub radius: u32,
-}
+pub struct ButtonMetrics { pub width: u32, pub height: u32, pub spacing: u32, pub radius: u32, pub margin: u32 }
 
-impl Default for ButtonMetrics {
-    fn default() -> Self {
-        ButtonLayout::default().preset()
-    }
-}
+impl Default for ButtonMetrics { fn default() -> Self { ButtonLayout::default().preset() } }
 
 impl ButtonLayout {
     pub const ALL: [ButtonLayout; 4] = [ButtonLayout::Native, ButtonLayout::Centered, ButtonLayout::Classic, ButtonLayout::Compact];
@@ -147,10 +148,10 @@ impl ButtonLayout {
     /// Curated `(width, height, spacing, radius)` defaults applied when picking a preset.
     pub fn preset(self) -> ButtonMetrics {
         match self {
-            ButtonLayout::Native => ButtonMetrics { width: 0, height: 0, spacing: 0, radius: 0 },
-            ButtonLayout::Centered => ButtonMetrics { width: 28, height: 20, spacing: 6, radius: 7 },
-            ButtonLayout::Classic => ButtonMetrics { width: 38, height: 22, spacing: 6, radius: 6 },
-            ButtonLayout::Compact => ButtonMetrics { width: 36, height: 18, spacing: 8, radius: 6 },
+            ButtonLayout::Native => ButtonMetrics { width: 0, height: 0, spacing: 0, radius: 0, margin: 0 },
+            ButtonLayout::Centered => ButtonMetrics { width: 28, height: 20, spacing: 6, radius: 7, margin: 7 },
+            ButtonLayout::Classic => ButtonMetrics { width: 38, height: 22, spacing: 6, radius: 6, margin: 6 },
+            ButtonLayout::Compact => ButtonMetrics { width: 36, height: 18, spacing: 8, radius: 6, margin: 5 },
         }
     }
 }
@@ -180,14 +181,9 @@ impl Default for Caption {
     fn default() -> Self {
         let button_layout = ButtonLayout::default();
         Caption {
-            enabled: true,
-            dark_native: true,
-            button_style: ButtonStyle::Windows,
-            button_layout,
-            button_metrics: button_layout.preset(),
-            mac_color: MacColor::Always,
-            mac_colored_buttons: false,
-            mac_always_colored: false,
+            enabled: true, dark_native: true, button_style: ButtonStyle::Windows, button_layout,
+            button_metrics: button_layout.preset(), mac_color: MacColor::Always,
+            mac_colored_buttons: false, mac_always_colored: false,
         }
     }
 }
@@ -247,10 +243,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            enabled: true,
-            vsync_pacer: true,
-            border: Border::default(),
-            caption: Caption::default(),
+            enabled: true, vsync_pacer: true, border: Border::default(), caption: Caption::default(),
             filters: Filters::default(),
             #[cfg(feature = "inject")]
             inject: Inject::default(),

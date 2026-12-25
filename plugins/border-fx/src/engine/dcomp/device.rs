@@ -27,7 +27,7 @@ use windows_sys::Win32::Foundation::{POINT, RECT};
 /// Size of the shared solid-colour tile scaled on the GPU for straight edges and title-bar fills.
 pub const SOLID_TEX: i32 = 4;
 
-const MAX_CACHE: usize = 16;
+const MAX_CACHE: usize = 72;
 
 /// The devices and tiny shared surface caches used by every decorated window.
 pub struct Devices {
@@ -72,7 +72,7 @@ impl Devices {
         Some(surf)
     }
 
-    /// Returns cached 9-slice corner + edge surfaces for `look` (~4 KB VRAM, shared across all windows).
+    /// Returns cached 9-slice corner + edge surfaces for `look` (shared across all windows).
     pub fn ring_assets(&mut self, look: Look) -> Option<RingAssets> {
         let key = RingKey::from(&look);
         if let Some(a) = self.rings.get(&key) {
@@ -81,8 +81,7 @@ impl Devices {
         if self.rings.len() >= MAX_CACHE {
             self.rings.clear();
         }
-        let solid = self.solid(look.argb)?;
-        let assets = ring::build_assets(&self.dcomp, solid, &look)?;
+        let assets = ring::build_assets(&self.dcomp, &look)?;
         self.rings.insert(key, assets.clone());
         Some(assets)
     }

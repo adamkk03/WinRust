@@ -1,8 +1,10 @@
 //! State transitions, live tracker snapshot, and config-file launch for the settings window.
 
-use super::layout::{Hit, LiveInfo, StepperId};
+use super::layout::{Hit, LiveInfo, StepperId, SwatchRole};
+use crate::presets::PRESETS;
 use crate::settings::{
-    BTN_HEIGHT_RANGE, BTN_RADIUS_RANGE, BTN_SPACING_RANGE, BTN_WIDTH_RANGE, RADIUS_RANGE, Settings, TOGGLES, WIDTH_RANGE,
+    BLUR_RANGE, BTN_HEIGHT_RANGE, BTN_MARGIN_RANGE, BTN_RADIUS_RANGE, BTN_SPACING_RANGE, BTN_WIDTH_RANGE,
+    RADIUS_RANGE, STRENGTH_RANGE, Settings, TOGGLES, WIDTH_RANGE,
 };
 use crate::store;
 use std::ptr::null;
@@ -76,23 +78,30 @@ pub(super) fn apply_hit(s: &mut Settings, hit: Hit) {
         Hit::Step(id, d) => match id {
             StepperId::BorderWidth => s.width = (s.width as i32 + d).clamp(WIDTH_RANGE.0 as i32, WIDTH_RANGE.1 as i32) as u32,
             StepperId::BorderRadius => s.radius = (s.radius as i32 + d).clamp(RADIUS_RANGE.0 as i32, RADIUS_RANGE.1 as i32) as u32,
+            StepperId::Blur => s.blur = (s.blur as i32 + d * 2).clamp(BLUR_RANGE.0 as i32, BLUR_RANGE.1 as i32) as u32,
+            StepperId::Strength => s.strength = (s.strength as i32 + d * 10).clamp(STRENGTH_RANGE.0 as i32, STRENGTH_RANGE.1 as i32) as u32,
             StepperId::BtnWidth => s.btn.width = step_auto(s.btn.width, d, 16, BTN_WIDTH_RANGE.1, 28, 2),
             StepperId::BtnHeight => s.btn.height = step_auto(s.btn.height, d, 12, BTN_HEIGHT_RANGE.1, 20, 2),
             StepperId::BtnSpacing => s.btn.spacing = (s.btn.spacing as i32 + d).clamp(BTN_SPACING_RANGE.0 as i32, BTN_SPACING_RANGE.1 as i32) as u32,
             StepperId::BtnRadius => s.btn.radius = (s.btn.radius as i32 + d).clamp(BTN_RADIUS_RANGE.0 as i32, BTN_RADIUS_RANGE.1 as i32) as u32,
+            StepperId::BtnMargin => s.btn.margin = (s.btn.margin as i32 + d).clamp(BTN_MARGIN_RANGE.0 as i32, BTN_MARGIN_RANGE.1 as i32) as u32,
         },
-        Hit::ActiveColor(rgb) => {
-            s.active_color = rgb;
-            s.follow_style = false;
-        }
-        Hit::InactiveColor(rgb) => {
-            s.inactive_color = rgb;
-            s.follow_style = false;
+        Hit::Swatch(role, rgb) => match role {
+            SwatchRole::Active => { s.active_color = rgb; s.follow_style = false; }
+            SwatchRole::Secondary => { s.secondary_color = rgb; s.aurora = false; }
+            SwatchRole::Inactive => { s.inactive_color = rgb; s.follow_style = false; }
+        },
+        Hit::Theme(i) => if let Some(&p) = PRESETS.get(i) { p.apply(s); },
+        Hit::Effect(e) => {
+            s.effect = e;
+            if e != crate::config::Effect::Solid { s.follow_style = false; }
         }
         Hit::ButtonLayout(bl) => {
             s.button_layout = bl;
             s.btn = bl.preset();
         }
+        Hit::SaveBtnPreset => s.saved_btn = Some(s.btn),
+        Hit::LoadBtnPreset => if let Some(b) = s.saved_btn { s.btn = b; },
         #[cfg(feature = "inject")]
         Hit::AppToggle(exe) => s.toggle_inject_exe(&exe),
         Hit::Reset => *s = Settings::default(),

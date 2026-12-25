@@ -45,6 +45,7 @@ pub struct Tracker {
     samples: SampleCache,
     dragging: Option<HWND>,
     vsync: VsyncPacer,
+    anim_phase: f32,
     #[cfg(feature = "inject")]
     inject: crate::inject::Manager,
 }
@@ -53,10 +54,12 @@ impl Tracker {
     pub fn new(cfg: Config) -> Tracker {
         let foreground = unsafe { GetForegroundWindow() } as isize;
         let win11 = winrust_common::win11();
+        let vsync = VsyncPacer::new();
+        vsync.set_anim(cfg.enabled && cfg.border.effect.animated());
         Tracker {
             cfg, win11, engine: engine::pick(win11), foreground,
             facts: HashMap::new(), infos: HashMap::new(), samples: SampleCache::default(),
-            dragging: None, vsync: VsyncPacer::new(),
+            dragging: None, vsync, anim_phase: 0.0,
             #[cfg(feature = "inject")]
             inject: crate::inject::Manager::new(),
         }
@@ -65,13 +68,21 @@ impl Tracker {
     pub fn reload(&mut self) {
         self.cfg = Config::load();
         self.samples.clear_all();
-        if !self.cfg.vsync_pacer {
-            self.dragging = None;
-            self.vsync.stop();
-        }
+        if !self.cfg.vsync_pacer { (self.dragging, ()) = (None, self.vsync.stop()); }
+        self.vsync.set_anim(self.cfg.enabled && self.cfg.border.effect.animated());
         #[cfg(feature = "inject")]
         self.inject.reconcile(|exe| self.cfg.should_inject(exe));
         self.update_all();
+    }
+
+    /// Advances `Pulse` / `Rainbow` animation (~30 fps) on the focused window only; timer stops completely when static.
+    pub fn tick_anim(&mut self) {
+        if !self.cfg.enabled || !self.cfg.border.effect.animated() { self.vsync.set_anim(false); return; }
+        let step = if self.cfg.border.effect == crate::config::Effect::Pulse { 1.0 / 90.0 } else { 1.0 / 150.0 };
+        self.anim_phase = (self.anim_phase + step) % 1.0;
+        if self.foreground != 0 && self.facts.get(&self.foreground).is_some_and(|f| f.want_border) {
+            self.update(self.foreground as HWND);
+        }
     }
 
     /// Runs when the one-shot settle timer fires: samples any foreground custom-chrome window whose delay elapsed.
@@ -107,19 +118,11 @@ impl Tracker {
         let key = hwnd as isize;
         if hwnd.is_null() || winfacts::is_own_overlay(hwnd) { return; }
         let facts = winfacts::read(hwnd);
-        if !rule::shell_window(&facts, &self.cfg) {
-            self.hide(hwnd);
-            return;
-        }
+        if !rule::shell_window(&facts, &self.cfg) { self.hide(hwnd); return; }
         let info = self.infos.entry(key).or_insert_with(|| Info { exe: winfacts::exe_name(hwnd), drivable: chrome::drivable(hwnd) });
-        if !self.cfg.exe_allowed(&info.exe) {
-            self.hide(hwnd);
-            return;
-        }
+        if !self.cfg.exe_allowed(&info.exe) { self.hide(hwnd); return; }
         #[cfg(feature = "inject")]
-        if self.cfg.should_inject(&info.exe) {
-            self.inject.ensure(hwnd, &info.exe);
-        }
+        if self.cfg.should_inject(&info.exe) { self.inject.ensure(hwnd, &info.exe); }
         let drivable = info.drivable;
         let Some(frame) = geometry::visible_frame(hwnd) else { self.hide(hwnd); return; };
         self.apply_frame(hwnd, key, frame, &facts, drivable);
@@ -127,10 +130,7 @@ impl Tracker {
 
     pub fn on_location(&mut self, hwnd: HWND) {
         if hwnd.is_null() || winfacts::is_own_overlay(hwnd) { return; }
-        match geometry::visible_frame(hwnd) {
-            Some(frame) => self.fast_track(hwnd, frame),
-            None => self.hide(hwnd),
-        }
+        match geometry::visible_frame(hwnd) { Some(frame) => self.fast_track(hwnd, frame), None => self.hide(hwnd) }
     }
 
     pub fn on_name_change(&mut self, hwnd: HWND) {
@@ -145,19 +145,12 @@ impl Tracker {
         }
     }
 
-    pub fn drag_end(&mut self, hwnd: HWND) {
-        self.stop_drag_if(hwnd);
-        self.update(hwnd);
-    }
+    pub fn drag_end(&mut self, hwnd: HWND) { self.stop_drag_if(hwnd); self.update(hwnd); }
 
     pub fn tick_drag(&mut self) {
         self.vsync.ack();
         let Some(hwnd) = self.dragging else { self.vsync.stop(); return; };
-        if unsafe { IsWindow(hwnd) } == 0 {
-            self.dragging = None;
-            self.vsync.stop();
-            return;
-        }
+        if unsafe { IsWindow(hwnd) } == 0 { self.dragging = None; self.vsync.stop(); return; }
         if let Some(frame) = geometry::visible_frame(hwnd) { self.fast_track(hwnd, frame); }
     }
 
@@ -168,10 +161,7 @@ impl Tracker {
     }
 
     fn stop_drag_if(&mut self, hwnd: HWND) {
-        if self.dragging == Some(hwnd) {
-            self.dragging = None;
-            self.vsync.stop();
-        }
+        if self.dragging == Some(hwnd) { self.dragging = None; self.vsync.stop(); }
     }
 
     fn fast_track(&mut self, hwnd: HWND, frame: Rect) {
@@ -209,7 +199,10 @@ impl Tracker {
         let colors = theme::current();
 
         let mut border = self.cfg.border;
-        if border.follow_style { (border.active, border.inactive) = (colors.bg, colors.bg); }
+        if border.follow_style {
+            if border.effect == crate::config::Effect::Solid { (border.active, border.inactive) = (colors.bg, colors.bg); }
+            else { (border.active, border.inactive) = (colors.accent, colors.line); }
+        }
         let want_border = self.cfg.enabled && rule::ring(facts);
 
         let f = self.facts.entry(key).or_default();
@@ -233,7 +226,7 @@ impl Tracker {
 
         self.engine.apply(&DecorInput {
             hwnd, frame, scale, dpi, focused, zoomed: facts.maximized, win11: self.win11, border, want_border,
-            caption: self.cfg.caption, geo, disabled, want_caption, title: &title, icon, colors,
+            caption: self.cfg.caption, geo, disabled, want_caption, title: &title, icon, colors, anim_phase: self.anim_phase,
         });
 
         let f = self.facts.get_mut(&key).unwrap();

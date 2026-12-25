@@ -1,7 +1,7 @@
 //! Two-pass WinRust-style painter for the settings window: Direct2D shapes first (`draw_shapes`), then DirectWrite
 //! text (`draw_text`) after the Direct2D pass ends so nested `BindDC`/`BeginDraw` calls never drop text.
 
-use super::layout::{BoxI, Hit, ItemKind, Layout};
+use super::layout::{BoxI, Hit, ItemKind, Layout, SwatchRole};
 use crate::caption::text_opaque as text;
 use crate::paint::{Box2, Canvas};
 use crate::settings::{Settings, TOGGLES};
@@ -53,10 +53,14 @@ pub fn draw_shapes(cv: &Canvas, w: i32, h: i32, scroll: i32, l: &Layout, s: &Set
                 let _ = cv.fill_round(box2(*minus, scroll), sc(5.0), 0xFF00_0000 | if hm { c.pressed } else { c.hover });
                 let _ = cv.fill_round(box2(*plus, scroll), sc(5.0), 0xFF00_0000 | if hp { c.pressed } else { c.hover });
             }
-            ItemKind::Swatches { selected, swatches, is_active, .. } => {
+            ItemKind::Swatches { role, selected, swatches, .. } => {
+                let show_sel = match role {
+                    SwatchRole::Secondary => !s.aurora,
+                    _ => !s.follow_style,
+                };
                 for &(sb, rgb) in swatches {
-                    let hit_this = hot == Some(&if *is_active { Hit::ActiveColor(rgb) } else { Hit::InactiveColor(rgb) });
-                    let chosen = !s.follow_style && *selected == rgb;
+                    let hit_this = hot == Some(&Hit::Swatch(*role, rgb));
+                    let chosen = show_sel && *selected == rgb;
                     if chosen || hit_this {
                         let ring = Box2 {
                             l: sb.l as f32 - sc(2.0),
@@ -71,18 +75,19 @@ pub fn draw_shapes(cv: &Canvas, w: i32, h: i32, scroll: i32, l: &Layout, s: &Set
                     let _ = cv.fill_round(box2(sb, scroll), sc(9.0), 0xFF00_0000 | fill);
                 }
             }
-            ItemKind::Segments { selected, pills, .. } => {
-                for &(pb, bl) in pills {
-                    let chosen = *selected == bl;
-                    let hovered = hot == Some(&Hit::ButtonLayout(bl));
-                    let fill = if chosen {
+            ItemKind::Pills { pills, .. } => {
+                for p in pills {
+                    let hovered = !p.disabled && hot == Some(&p.hit);
+                    let fill = if p.selected {
                         if item.dim { theme::mix(c.accent, c.bg, 0.5) } else { c.accent }
+                    } else if p.disabled {
+                        theme::mix(c.hover, card_bg, 0.5)
                     } else if hovered {
                         c.pressed
                     } else {
                         c.hover
                     };
-                    let _ = cv.fill_round(box2(pb, scroll), sc(5.0), 0xFF00_0000 | fill);
+                    let _ = cv.fill_round(box2(p.rect, scroll), sc(5.0), 0xFF00_0000 | fill);
                 }
             }
             #[cfg(feature = "inject")]
@@ -178,12 +183,14 @@ pub fn draw_text(dc: HDC, w: i32, h: i32, scroll: i32, l: &Layout, s: &Settings,
                 let right = swatches.first().map_or(r.r - ip, |(sb, _)| sb.l - sc(8.0));
                 text(dc, label, rect(r.l + ip, t, right, b), face, sc(13.0), col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
-            ItemKind::Segments { label, selected, pills } => {
-                let right = pills.first().map_or(r.r - ip, |(pb, _)| pb.l - sc(6.0));
-                text(dc, label, rect(r.l + ip, t, right, b), face, sc(13.0), col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                for &(pb, bl) in pills {
-                    let pcol = if *selected == bl { 0xFFFFFF } else { col };
-                    text(dc, bl.label(), rect(pb.l, pb.t - scroll, pb.r, pb.b - scroll), face, sc(11.0), pcol, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            ItemKind::Pills { label, pills } => {
+                if let Some(lbl) = label {
+                    let right = pills.first().map_or(r.r - ip, |p| p.rect.l - sc(6.0));
+                    text(dc, lbl, rect(r.l + ip, t, right, b), face, sc(13.0), col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                }
+                for p in pills {
+                    let pcol = if p.selected { 0xFFFFFF } else if p.disabled { dim_text } else { col };
+                    text(dc, p.label, rect(p.rect.l, p.rect.t - scroll, p.rect.r, p.rect.b - scroll), face, sc(11.0), pcol, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
             }
             #[cfg(feature = "inject")]

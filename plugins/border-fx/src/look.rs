@@ -5,7 +5,8 @@
 //! arc of radius `R` to stay completely outside that square corner (zero poke-through!), geometry requires
 //! `sqrt(2) * (R - pad) <= R`, i.e. `R <= pad * 3.41`. Concentric `inner_radius` then rounds the inner edge cleanly.
 
-use crate::config::Border;
+use crate::config::{Border, Effect};
+use crate::effects;
 
 /// Windows 11 rounds top-level windows to 8 logical px.
 const WIN11_RADIUS: f32 = 8.0;
@@ -17,22 +18,54 @@ const MAX_WIN10_INNER: f32 = 10.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Look {
-    /// How far the overlay reaches outside the window's visible frame on all 4 sides, px.
+    /// Solid core border outside the window's visible frame, px.
     pub pad: i32,
+    /// Soft outer halo (glow / shadow / glass frost) outside `pad`, px. Host extends `pad + halo` outside `frame`.
+    pub halo: i32,
     /// How far the ring reaches into the frame, px.
     pub overlap: i32,
-    /// Corner radius of the ring's outer edge, px.
+    /// Corner radius of the solid core ring's outer edge, px.
     pub outer_radius: f32,
     /// Corner radius of the ring's inner edge, px (concentric with outer_radius).
     pub inner_radius: f32,
-    /// 0xAARRGGBB.
+    /// Primary 0xAARRGGBB (TL corner, used by Solid & layered fallback).
     pub argb: u32,
+    /// 4-corner RGBs `[TL, TR, BL, BR]` (0x00RRGGBB) for multi-stop effects (Gradient, Aurora, Glow, Glass, Rainbow).
+    pub corners: [u32; 4],
+    /// Active visual effect.
+    pub effect: Effect,
+    /// Effect opacity / intensity `0.0..=1.0`.
+    pub strength: f32,
+}
+
+impl Look {
+    /// Total outward extension of the overlay host outside `frame` on all 4 sides, px.
+    pub fn total_pad(self) -> i32 {
+        self.pad + self.halo
+    }
+
+    /// Distance from host outer edge `0` to the inner window opening (`halo + pad + overlap`), px.
+    pub fn total_edge(self) -> i32 {
+        self.halo + self.pad + self.overlap
+    }
+
+    /// True if all 4 corners share one RGB colour (lets edges use a tiny 4 px tile instead of a 64 px gradient strip).
+    pub fn uniform_color(self) -> bool {
+        let c = self.corners[0];
+        self.corners[1] == c && self.corners[2] == c && self.corners[3] == c
+    }
 }
 
 /// The look of the border of a window at `dpi` (0 = unknown, taken as 96), on Windows 11 or not, focused or not.
 pub fn look(b: &Border, dpi: u32, win11: bool, focused: bool) -> Look {
+    look_with(b, dpi, win11, focused, 0x161618, 0.0)
+}
+
+/// Full M4 resolver including desktop theme `bg` (for WinRust Aurora/Glass blending) and animation `phase` (`0..1`).
+pub fn look_with(b: &Border, dpi: u32, win11: bool, focused: bool, bg: u32, phase: f32) -> Look {
     let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
     let pad = ((b.width * scale).round() as i32).max(1);
+    let halo = effects::halo_px(b, scale, focused);
     let overlap = 1;
     let edge = (pad + overlap) as f32;
     let wanted = (b.radius * scale).max(0.0);
@@ -47,8 +80,18 @@ pub fn look(b: &Border, dpi: u32, win11: bool, focused: bool) -> Look {
         let inner = (outer - edge).clamp(0.0, MAX_WIN10_INNER * scale);
         (inner, outer)
     };
-    let rgb = if focused { b.active } else { b.inactive };
-    Look { pad, overlap, outer_radius, inner_radius, argb: 0xFF00_0000 | (rgb & 0x00FF_FFFF) }
+    let (corners, strength) = effects::resolve(b, focused, bg, phase);
+    Look {
+        pad,
+        halo,
+        overlap,
+        outer_radius,
+        inner_radius,
+        argb: 0xFF00_0000 | (corners[0] & 0x00FF_FFFF),
+        corners,
+        effect: b.effect,
+        strength,
+    }
 }
 
 #[cfg(test)]

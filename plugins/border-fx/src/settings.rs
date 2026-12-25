@@ -1,7 +1,7 @@
 //! User-facing BorderFX settings, saved in WinRust's flat `key=value` format (`%ProgramData%\WinRust\border-fx.txt`)
 //! so WinRust's future extension system can read and drive the exact same file without migration.
 
-use crate::config::{ButtonLayout, ButtonMetrics};
+use crate::config::{ButtonLayout, ButtonMetrics, Effect};
 use std::fmt::Write as _;
 
 /// One on/off setting: its file key, UI section, and accessor pair.
@@ -23,31 +23,22 @@ impl Toggle {
 
 /// Curated border colour swatches offered in the settings UI (0xRRGGBB). Any hex colour also parses from `border-fx.txt`.
 pub const ACTIVE_SWATCHES: [u32; 8] = [
-    0x5B8DEF, // Calm blue
-    0xFF80C0, // WinRust pink
-    0x8B5CF6, // Violet
-    0x2DD4BF, // Teal
-    0x22C55E, // Emerald
-    0xF59E0B, // Amber
-    0xE4E4E7, // Light neutral
-    0x161618, // WinRust dark bg
+    0x5B8DEF, 0xFF80C0, 0x8B5CF6, 0x2DD4BF, 0x22C55E, 0xF59E0B, 0xE4E4E7, 0x161618,
 ];
 
 pub const INACTIVE_SWATCHES: [u32; 6] = [
-    0x161618, // WinRust dark bg
-    0x2E2E32, // WinRust line
-    0x3F3F46, // Slate
-    0x52525B, // Muted grey
-    0x3B82F6, // Dim blue
-    0x71717A, // Silver
+    0x161618, 0x2E2E32, 0x3F3F46, 0x52525B, 0x3B82F6, 0x71717A,
 ];
 
 pub const WIDTH_RANGE: (u32, u32) = (1, 6);
 pub const RADIUS_RANGE: (u32, u32) = (0, 20);
+pub const BLUR_RANGE: (u32, u32) = (4, 24);
+pub const STRENGTH_RANGE: (u32, u32) = (20, 100);
 pub const BTN_WIDTH_RANGE: (u32, u32) = (0, 56);
 pub const BTN_HEIGHT_RANGE: (u32, u32) = (0, 36);
 pub const BTN_SPACING_RANGE: (u32, u32) = (0, 16);
 pub const BTN_RADIUS_RANGE: (u32, u32) = (0, 16);
+pub const BTN_MARGIN_RANGE: (u32, u32) = (0, 20);
 
 /// All user-editable settings persisted to `%ProgramData%\WinRust\border-fx.txt`.
 #[derive(Clone, PartialEq, Debug)]
@@ -55,8 +46,13 @@ pub struct Settings {
     pub enabled: bool,
     pub follow_style: bool,
     pub match_app_color: bool,
+    pub effect: Effect,
+    pub aurora: bool,
     pub active_color: u32,
+    pub secondary_color: u32,
     pub inactive_color: u32,
+    pub blur: u32,
+    pub strength: u32,
     pub replace_titlebars: bool,
     pub dark_native: bool,
     pub skip_fullscreen: bool,
@@ -65,6 +61,7 @@ pub struct Settings {
     pub mac_always_colored: bool,
     pub button_layout: ButtonLayout,
     pub btn: ButtonMetrics,
+    pub saved_btn: Option<ButtonMetrics>,
     pub width: u32,
     pub radius: u32,
     /// Optional comma-separated user additions/overrides to the denied exe list (empty = use built-in defaults).
@@ -80,22 +77,12 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            enabled: true,
-            follow_style: true,
-            match_app_color: true,
-            active_color: 0x5B8DEF,
-            inactive_color: 0x2E2E32,
-            replace_titlebars: true,
-            dark_native: true,
-            skip_fullscreen: true,
-            vsync_pacer: true,
-            mac_colored_buttons: false,
-            mac_always_colored: false,
-            button_layout: ButtonLayout::Centered,
-            btn: ButtonLayout::Centered.preset(),
-            width: 2,
-            radius: 8,
-            deny_exe: Vec::new(),
+            enabled: true, follow_style: true, match_app_color: true, effect: Effect::Solid, aurora: false,
+            active_color: 0x5B8DEF, secondary_color: 0x8B5CF6, inactive_color: 0x2E2E32, blur: 14, strength: 80,
+            replace_titlebars: true, dark_native: true, skip_fullscreen: true, vsync_pacer: true,
+            mac_colored_buttons: false, mac_always_colored: false,
+            button_layout: ButtonLayout::Centered, btn: ButtonLayout::Centered.preset(), saved_btn: None,
+            width: 2, radius: 8, deny_exe: Vec::new(),
             #[cfg(feature = "inject")]
             inject_enabled: false,
             #[cfg(feature = "inject")]
@@ -110,21 +97,23 @@ impl Default for Settings {
 pub const T_ENABLED: usize = 0;
 pub const T_FOLLOW_STYLE: usize = 1;
 pub const T_MATCH_APP_COLOR: usize = 2;
-pub const T_REPLACE_TITLEBARS: usize = 3;
-pub const T_DARK_NATIVE: usize = 4;
-pub const T_MAC_COLORED: usize = 5;
-pub const T_MAC_ALWAYS: usize = 6;
-pub const T_SKIP_FULLSCREEN: usize = 7;
-pub const T_VSYNC_PACER: usize = 8;
+pub const T_AURORA: usize = 3;
+pub const T_REPLACE_TITLEBARS: usize = 4;
+pub const T_DARK_NATIVE: usize = 5;
+pub const T_MAC_COLORED: usize = 6;
+pub const T_MAC_ALWAYS: usize = 7;
+pub const T_SKIP_FULLSCREEN: usize = 8;
+pub const T_VSYNC_PACER: usize = 9;
 #[cfg(feature = "inject")]
-pub const T_INJECT_ENABLED: usize = 9;
+pub const T_INJECT_ENABLED: usize = 10;
 #[cfg(feature = "inject")]
-pub const T_INJECT_ALL: usize = 10;
+pub const T_INJECT_ALL: usize = 11;
 
 pub const TOGGLES: &[Toggle] = &[
     Toggle { key: "enabled", label: "Show borders", get: |s| s.enabled, set: |s, v| s.enabled = v },
     Toggle { key: "follow_style", label: "Match WinRust style", get: |s| s.follow_style, set: |s, v| s.follow_style = v },
     Toggle { key: "match_app_color", label: "Match app colour (custom bars)", get: |s| s.match_app_color, set: |s, v| s.match_app_color = v },
+    Toggle { key: "aurora", label: "WinRust Aurora palette", get: |s| s.aurora, set: |s, v| s.aurora = v },
     Toggle { key: "replace_titlebars", label: "Replace title bars", get: |s| s.replace_titlebars, set: |s, v| s.replace_titlebars = v },
     Toggle { key: "dark_native", label: "Darken native title bars", get: |s| s.dark_native, set: |s, v| s.dark_native = v },
     Toggle { key: "mac_colored_buttons", label: "macOS button colours", get: |s| s.mac_colored_buttons, set: |s, v| s.mac_colored_buttons = v },
@@ -156,11 +145,23 @@ fn parse_exe_list(s: &str) -> Vec<String> {
     out
 }
 
+fn parse_btn_preset(s: &str) -> Option<ButtonMetrics> {
+    let n: Vec<u32> = s.split(',').filter_map(|p| p.trim().parse::<u32>().ok()).collect();
+    if n.len() != 5 { return None; }
+    Some(ButtonMetrics {
+        width: n[0].clamp(BTN_WIDTH_RANGE.0, BTN_WIDTH_RANGE.1),
+        height: n[1].clamp(BTN_HEIGHT_RANGE.0, BTN_HEIGHT_RANGE.1),
+        spacing: n[2].clamp(BTN_SPACING_RANGE.0, BTN_SPACING_RANGE.1),
+        radius: n[3].clamp(BTN_RADIUS_RANGE.0, BTN_RADIUS_RANGE.1),
+        margin: n[4].clamp(BTN_MARGIN_RANGE.0, BTN_MARGIN_RANGE.1),
+    })
+}
+
 impl Settings {
     /// Parses the `key=value` file (unknown keys and junk ignored; missing keys keep defaults).
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
-        let (mut has_w, mut has_h, mut has_sp, mut has_r) = (false, false, false, false);
+        let (mut has_w, mut has_h, mut has_sp, mut has_r, mut has_m) = (false, false, false, false, false);
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
@@ -168,13 +169,19 @@ impl Settings {
             match k {
                 "width" => if let Ok(w) = v.parse::<u32>() { s.width = w.clamp(WIDTH_RANGE.0, WIDTH_RANGE.1); },
                 "radius" => if let Ok(r) = v.parse::<u32>() { s.radius = r.clamp(RADIUS_RANGE.0, RADIUS_RANGE.1); },
+                "effect" => s.effect = Effect::parse(v),
+                "blur" => if let Ok(b) = v.parse::<u32>() { s.blur = b.clamp(BLUR_RANGE.0, BLUR_RANGE.1); },
+                "strength" => if let Ok(x) = v.parse::<u32>() { s.strength = x.clamp(STRENGTH_RANGE.0, STRENGTH_RANGE.1); },
                 "active_color" => if let Some(c) = parse_hex_rgb(v) { s.active_color = c; },
+                "secondary_color" => if let Some(c) = parse_hex_rgb(v) { s.secondary_color = c; },
                 "inactive_color" => if let Some(c) = parse_hex_rgb(v) { s.inactive_color = c; },
                 "button_layout" => s.button_layout = ButtonLayout::parse(v),
                 "btn_width" => if let Ok(x) = v.parse::<u32>() { s.btn.width = x.clamp(BTN_WIDTH_RANGE.0, BTN_WIDTH_RANGE.1); has_w = true; },
                 "btn_height" => if let Ok(x) = v.parse::<u32>() { s.btn.height = x.clamp(BTN_HEIGHT_RANGE.0, BTN_HEIGHT_RANGE.1); has_h = true; },
                 "btn_spacing" => if let Ok(x) = v.parse::<u32>() { s.btn.spacing = x.clamp(BTN_SPACING_RANGE.0, BTN_SPACING_RANGE.1); has_sp = true; },
                 "btn_radius" => if let Ok(x) = v.parse::<u32>() { s.btn.radius = x.clamp(BTN_RADIUS_RANGE.0, BTN_RADIUS_RANGE.1); has_r = true; },
+                "btn_margin" => if let Ok(x) = v.parse::<u32>() { s.btn.margin = x.clamp(BTN_MARGIN_RANGE.0, BTN_MARGIN_RANGE.1); has_m = true; },
+                "saved_btn" => s.saved_btn = parse_btn_preset(v),
                 "deny_exe" => s.deny_exe = parse_exe_list(v),
                 #[cfg(feature = "inject")]
                 "inject_allow_exe" => s.inject_allow_exe = parse_exe_list(v),
@@ -186,6 +193,7 @@ impl Settings {
         if !has_h { s.btn.height = p.height; }
         if !has_sp { s.btn.spacing = p.spacing; }
         if !has_r { s.btn.radius = p.radius; }
+        if !has_m { s.btn.margin = p.margin; }
         s
     }
 
@@ -194,15 +202,23 @@ impl Settings {
         for t in TOGGLES {
             let _ = writeln!(out, "{}={}", t.key, if t.read(self) { 1 } else { 0 });
         }
+        let _ = writeln!(out, "effect={}", self.effect.name());
         let _ = writeln!(out, "width={}", self.width);
         let _ = writeln!(out, "radius={}", self.radius);
+        let _ = writeln!(out, "blur={}", self.blur);
+        let _ = writeln!(out, "strength={}", self.strength);
         let _ = writeln!(out, "active_color={:06X}", self.active_color & 0xFF_FFFF);
+        let _ = writeln!(out, "secondary_color={:06X}", self.secondary_color & 0xFF_FFFF);
         let _ = writeln!(out, "inactive_color={:06X}", self.inactive_color & 0xFF_FFFF);
         let _ = writeln!(out, "button_layout={}", self.button_layout.name());
         let _ = writeln!(out, "btn_width={}", self.btn.width);
         let _ = writeln!(out, "btn_height={}", self.btn.height);
         let _ = writeln!(out, "btn_spacing={}", self.btn.spacing);
         let _ = writeln!(out, "btn_radius={}", self.btn.radius);
+        let _ = writeln!(out, "btn_margin={}", self.btn.margin);
+        if let Some(b) = self.saved_btn {
+            let _ = writeln!(out, "saved_btn={},{},{},{},{}", b.width, b.height, b.spacing, b.radius, b.margin);
+        }
         if !self.deny_exe.is_empty() {
             let _ = writeln!(out, "deny_exe={}", self.deny_exe.join(","));
         }
@@ -229,12 +245,17 @@ impl Settings {
         use crate::config::{ButtonStyle, MacColor};
         cfg.enabled = self.enabled;
         cfg.vsync_pacer = self.vsync_pacer;
+        cfg.border.effect = self.effect;
+        cfg.border.aurora = self.aurora;
         cfg.border.follow_style = self.follow_style;
         cfg.border.match_app_color = self.match_app_color;
         cfg.border.active = self.active_color;
+        cfg.border.secondary = self.secondary_color;
         cfg.border.inactive = self.inactive_color;
         cfg.border.width = self.width as f32;
         cfg.border.radius = self.radius as f32;
+        cfg.border.blur = self.blur as f32;
+        cfg.border.strength = self.strength as f32 / 100.0;
         cfg.caption.enabled = self.replace_titlebars;
         cfg.caption.dark_native = self.dark_native;
         cfg.caption.button_style = ButtonStyle::Windows;
@@ -268,12 +289,18 @@ mod tests {
         s.replace_titlebars = false;
         s.mac_colored_buttons = true;
         s.mac_always_colored = true;
+        s.effect = Effect::Glow;
+        s.aurora = true;
+        s.blur = 18;
+        s.strength = 90;
         s.button_layout = ButtonLayout::Native;
-        s.btn = ButtonMetrics { width: 32, height: 22, spacing: 5, radius: 9 };
+        s.btn = ButtonMetrics { width: 32, height: 22, spacing: 5, radius: 9, margin: 8 };
+        s.saved_btn = Some(ButtonMetrics { width: 26, height: 18, spacing: 4, radius: 6, margin: 10 });
         s.vsync_pacer = false;
         s.width = 4;
         s.radius = 14;
         s.active_color = 0xFF80C0;
+        s.secondary_color = 0x2DD4BF;
         s.inactive_color = 0x3F3F46;
         s.deny_exe = vec!["mygame.exe".into()];
         #[cfg(feature = "inject")]

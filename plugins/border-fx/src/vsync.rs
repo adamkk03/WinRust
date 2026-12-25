@@ -20,6 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const WM_VSYNC: u32 = WM_APP + 0x42;
 const SAMPLE_TIMER_ID: usize = 7;
+const ANIM_TIMER_ID: usize = 8;
 
 struct Shared {
     state: Mutex<(bool, bool)>, // (active, stop)
@@ -53,6 +54,10 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
     if msg == WM_TIMER && wparam == SAMPLE_TIMER_ID {
         unsafe { KillTimer(hwnd, SAMPLE_TIMER_ID) };
         crate::hook::with_tracker(|t| t.tick_samples());
+        return 0;
+    }
+    if msg == WM_TIMER && wparam == ANIM_TIMER_ID {
+        crate::hook::with_tracker(|t| t.tick_anim());
         return 0;
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -107,6 +112,14 @@ impl VsyncPacer {
     pub fn arm_sample(&self, delay_ms: u32) {
         if !self.hwnd.is_null() {
             unsafe { SetTimer(self.hwnd, SAMPLE_TIMER_ID, delay_ms.max(50), None) };
+        }
+    }
+
+    /// Starts or stops the ~30 fps UI-thread animation timer (used ONLY for `Effect::Pulse` / `Effect::Rainbow`).
+    pub fn set_anim(&self, active: bool) {
+        if self.hwnd.is_null() { return; }
+        unsafe {
+            if active { SetTimer(self.hwnd, ANIM_TIMER_ID, 33, None); } else { KillTimer(self.hwnd, ANIM_TIMER_ID); }
         }
     }
 }
