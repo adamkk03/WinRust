@@ -64,11 +64,11 @@ pub(super) unsafe fn start_mark(dc: HDC, cx: f32, cy: f32, s: f32, c: u32, a: f3
     }
 }
 
-/// Task View: a window with another behind it, in outline.
-pub(super) unsafe fn windows_mark(dc: HDC, cx: f32, cy: f32, s: f32, c: u32, a: f32) {
+/// Task View: a window with another behind it, in outline. Returns false if GDI+ is unavailable.
+pub(crate) unsafe fn windows_mark(dc: HDC, cx: f32, cy: f32, s: f32, c: u32, a: f32) -> bool {
     let g = canvas(dc);
     if g.is_null() {
-        return;
+        return false;
     }
     let mut pen: *mut GpPen = null_mut();
     let t = (s * 0.1).max(1.0);
@@ -88,22 +88,27 @@ pub(super) unsafe fn windows_mark(dc: HDC, cx: f32, cy: f32, s: f32, c: u32, a: 
     GdipDeletePath(front);
     GdipDeletePen(pen);
     GdipDeleteGraphics(g);
+    true
 }
 
 /// A magnifier, drawn (the icon font is sized by the icon setting, a drawn one stays crisp at any size).
-pub(super) unsafe fn magnifier(dc: HDC, cx: f32, cy: f32, s: f32, c: u32, a: f32) {
+/// Returns false if GDI+ is unavailable.
+pub(crate) unsafe fn magnifier(dc: HDC, cx: f32, cy: f32, s: f32, c: u32, a: f32) -> bool {
     let g = canvas(dc);
     if g.is_null() {
-        return;
+        return false;
     }
     let mut pen: *mut GpPen = null_mut();
     GdipCreatePen1(argb(c, a), (s * 0.13).max(1.0), UnitPixel, &mut pen);
+    GdipSetPenStartCap(pen, LineCapRound);
+    GdipSetPenEndCap(pen, LineCapRound);
     let d = s * 0.68;
     let (x, y) = (cx - s / 2.0, cy - s / 2.0);
     windows_sys::Win32::Graphics::GdiPlus::GdipDrawEllipse(g, pen, x, y, d, d);
     GdipDrawLine(g, pen, x + d * 0.86, y + d * 0.86, x + s, y + s);
     GdipDeletePen(pen);
     GdipDeleteGraphics(g);
+    true
 }
 
 /// An upright hairline (a divider).

@@ -98,11 +98,16 @@ pub(crate) unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, c
         let Some(at) = at else { continue };
         let slots = lead_keys().iter().filter(|&&x| x == k).count() as i32;
         let icon_cell = cell(at, if slots > 1 { sc(36) } else { len });
-        SelectObject(dc, navigation_font(icon_cell, f_glyph));
+        let cx = (icon_cell.left + icon_cell.right) as f32 / 2.0;
+        let cy = (icon_cell.top + icon_cell.bottom) as f32 / 2.0;
+        let side = crate::paint::navigation_px(icon_cell).unwrap_or_else(|| icon_sc(16)) as f32;
         if slots > 1 {
             let rc = cell(at, slots * (l.bw + l.gap) - l.gap);
             glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.7), pal().hover, sc(16));
-            text(dc, glyph, icon_cell, pal().dim, DT_CENTER);
+            if !(k == SEARCH && crate::mac::magnifier(dc, cx, cy, (side * 0.92).max(10.0), pal().dim, 1.0)) {
+                SelectObject(dc, navigation_font(icon_cell, f_glyph));
+                text(dc, glyph, icon_cell, pal().dim, DT_CENTER);
+            }
             SelectObject(dc, bar_fonts()[0]);
             let at = RECT { left: rc.left + sc(38), right: rc.right - sc(8), ..rc };
             match fly::typed().filter(|q| !q.is_empty()) {
@@ -113,7 +118,16 @@ pub(crate) unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, c
             continue;
         }
         glow(dc, k, hot == k, icon_cell, pal().bg, pal().hover, sc(8));
-        text(dc, glyph, icon_cell, if hot == k { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
+        let ink = if hot == k { pal().text } else { mix(pal().dim, pal().text, 0.5) };
+        let drawn = match k {
+            SEARCH => crate::mac::magnifier(dc, cx, cy, (side * 0.92).max(10.0), ink, 1.0),
+            TASKVIEW => crate::mac::windows_mark(dc, cx, cy, (side * 1.05).max(12.0), ink, 1.0),
+            _ => false,
+        };
+        if !drawn {
+            SelectObject(dc, navigation_font(icon_cell, f_glyph));
+            text(dc, glyph, icon_cell, ink, DT_CENTER);
+        }
         SelectObject(dc, f_glyph);
     }
 }

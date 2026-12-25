@@ -24,12 +24,12 @@ pub(crate) use corner::corner_wanted;
 pub(crate) use draw::paint;
 pub(crate) use icons::{canvas, draw_icon, draw_icon_temp, draw_tray_icon, forget_icons, forget_tray_icons};
 pub(crate) use labels::{app_name, clock_line, label, real_name};
-pub(crate) use shapes::{field, fill_round, hair, wash};
+pub(crate) use shapes::{field, fill_round, hair, magnifier, wash, windows_mark};
 pub(crate) use system::{dib, draw_avatar, power_with_update, radius, update_waits, user_name, welcome};
 
 use anim::hop;
 use labels::button_app;
-use shapes::{argb, divider, magnifier, round_path, start_mark, windows_mark};
+use shapes::{argb, divider, round_path, start_mark};
 
 thread_local! {
     static SEEN: RefCell<HashMap<isize, u64>> = RefCell::new(HashMap::new()); // when each dock icon first showed
