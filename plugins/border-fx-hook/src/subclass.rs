@@ -10,6 +10,7 @@
 //! never unwind into -- and abort -- the host app.
 
 use crate::ipc::{self, FramePacket};
+use std::cell::Cell;
 use std::panic::catch_unwind;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -18,6 +19,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, FindWindowW, GA_ROOT, GetAncestor, GetWindowLongW, GetWindowRect, SendMessageW, CWPRETSTRUCT,
     GWL_STYLE, HC_ACTION, WM_COPYDATA, WM_SIZE, WM_WINDOWPOSCHANGED, WS_CHILD,
 };
+
+thread_local! {
+    /// Last forwarded `(hwnd, [l, t, r, b])` on this UI thread so `WM_WINDOWPOSCHANGED` + `WM_SIZE` for the exact same
+    /// frame don't send duplicate synchronous `WM_COPYDATA` packets.
+    static LAST: Cell<(isize, [i32; 4])> = const { Cell::new((0, [0; 4])) };
+}
 
 /// Whether `hwnd` is a real top-level window (the app's frame), not a child control. The thread processes `WM_SIZE`
 /// for its toolbar, status bar, editor control and so on; forwarding those made border-fx draw stray borders around
@@ -47,7 +54,7 @@ fn frame(hwnd: HWND) -> Option<RECT> {
     None
 }
 
-/// Sends the current frame of `hwnd` to border-fx's receiver window, if it is running.
+/// Sends the current frame of `hwnd` to border-fx's receiver window, if it changed since the last forward.
 fn forward(hwnd: HWND) {
     let class = ipc::receiver_class_w();
     let recv = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
@@ -55,6 +62,10 @@ fn forward(hwnd: HWND) {
         return; // border-fx not running: nothing to do
     }
     let Some(r) = frame(hwnd) else { return };
+    let key = (hwnd as isize, [r.left, r.top, r.right, r.bottom]);
+    if LAST.with(|c| c.replace(key) == key) {
+        return;
+    }
     let packet = FramePacket { hwnd: hwnd as u64, left: r.left, top: r.top, right: r.right, bottom: r.bottom };
     let cds = COPYDATASTRUCT {
         dwData: ipc::FRAME_TAG,
