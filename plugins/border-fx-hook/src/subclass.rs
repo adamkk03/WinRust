@@ -9,6 +9,7 @@
 //! Panic safety: the whole body is wrapped in `catch_unwind` (the crate is `panic = "unwind"`), so a bug here can
 //! never unwind into -- and abort -- the host app.
 
+use crate::glass;
 use crate::ipc::{self, FramePacket};
 use std::cell::Cell;
 use std::panic::catch_unwind;
@@ -17,7 +18,7 @@ use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FR
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, FindWindowW, GA_ROOT, GetAncestor, GetWindowLongW, GetWindowRect, SendMessageW, CWPRETSTRUCT,
-    GWL_STYLE, HC_ACTION, WM_COPYDATA, WM_SIZE, WM_WINDOWPOSCHANGED, WS_CHILD,
+    GWL_STYLE, HC_ACTION, WM_COPYDATA, WM_DESTROY, WM_SIZE, WM_WINDOWPOSCHANGED, WS_CHILD,
 };
 
 thread_local! {
@@ -88,9 +89,13 @@ pub extern "system" fn call_wnd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code == HC_ACTION as i32 {
         let _ = catch_unwind(|| {
             let cwp = unsafe { &*(lparam as *const CWPRETSTRUCT) };
-            // Only the top-level frame, never child controls (toolbar/status/editor) -- those fire WM_SIZE too and
-            // produced stray borders. This also removes the extra forwards that made the frame border jitter.
-            if (cwp.message == WM_WINDOWPOSCHANGED || cwp.message == WM_SIZE) && is_top_level(cwp.hwnd) {
+            let gmsg = glass::msg_id();
+            if gmsg != 0 && cwp.message == gmsg && is_top_level(cwp.hwnd) {
+                glass::set(cwp.hwnd, cwp.wParam as i32);
+            } else if cwp.message == WM_DESTROY {
+                glass::on_destroy(cwp.hwnd);
+            } else if (cwp.message == WM_WINDOWPOSCHANGED || cwp.message == WM_SIZE) && is_top_level(cwp.hwnd) {
+                glass::on_resize(cwp.hwnd);
                 forward(cwp.hwnd);
             }
         });

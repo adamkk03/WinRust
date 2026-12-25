@@ -24,7 +24,7 @@ pub fn draw(dc: &ID2D1DeviceContext, dw: &IDWriteFactory, ox: f32, oy: f32, w: f
     }
     match s.style {
         ButtonStyle::Windows => draw_windows(dc, dw, ox, oy, w, h, s),
-        ButtonStyle::Mac => draw_mac(dc, ox, oy, h, s),
+        ButtonStyle::Mac => draw_mac(dc, ox, oy, w, h, s),
     }
 }
 
@@ -84,32 +84,32 @@ fn draw_windows(dc: &ID2D1DeviceContext, dw: &IDWriteFactory, ox: f32, oy: f32, 
     true
 }
 
-fn draw_mac(dc: &ID2D1DeviceContext, ox: f32, oy: f32, h: f32, s: &State) -> bool {
+fn draw_mac(dc: &ID2D1DeviceContext, ox: f32, oy: f32, w: f32, h: f32, s: &State) -> bool {
+    let bl = crate::btngeo::compute(s.geo.slots, w, h, s.scale, s.zoomed, s.layout, s.metrics);
     let group_hot = s.hot.is_some();
     let coloured = match s.mac_color {
-        MacColor::Always => true,
+        MacColor::Always => s.focused || group_hot,
         MacColor::OnHover => group_hot,
         MacColor::Never => false,
     };
-    let d = (h * 0.42).min(14.0 * s.scale);
-    for (i, slot) in s.slots().enumerate() {
-        let Some((x0, x1)) = slot else { continue };
-        let cx = ox + (x0 + x1) as f32 / 2.0;
-        let cy = oy + h / 2.0;
-        let fill = if s.disabled[i] || !coloured { MAC_GREY } else { MAC_DOTS[i] };
-        let dot = D2D_RECT_F { left: cx - d / 2.0, top: cy - d / 2.0, right: cx + d / 2.0, bottom: cy + d / 2.0 };
-        if !fill_round(dc, dot, d / 2.0, 0xFF00_0000 | fill) {
+    for (i, slot) in bl.rects.iter().enumerate() {
+        let Some(br) = *slot else { continue };
+        let d = (br.r - br.l).min(br.b - br.t).max(8.0 * s.scale);
+        let (cx, cy) = (ox + (br.l + br.r) * 0.5, oy + (br.t + br.b) * 0.5);
+        let base = if s.disabled[i] || !coloured { MAC_GREY } else { MAC_DOTS[i] };
+        let fill = if s.hot == Some(i) && s.pressed { crate::theme::mix(base, 0x000000, 0.25) } else { base };
+        let dot = D2D_RECT_F { left: cx - d * 0.5, top: cy - d * 0.5, right: cx + d * 0.5, bottom: cy + d * 0.5 };
+        if !fill_round(dc, dot, d * 0.5, 0xFF00_0000 | fill) {
             return false;
         }
+        // Subtle macOS Sonoma/Tahoe 1px inner border ring for tactile dot depth.
+        stroke_round(dc, dot, d * 0.5, (0.85 * s.scale).max(0.8), if s.colors.dark { 0x26FF_FFFF } else { 0x2200_0000 });
         if group_hot && !s.disabled[i] {
-            let px = (d * 0.7).round();
-            let e = px * 0.4;
-            let wdt = (px / 6.0).max(1.0);
-            let argb = 0xFF00_0000 | MAC_GLYPH;
+            let e = d * 0.23;
+            let wdt = (d * 0.11).max(1.1);
+            let argb = 0xCC00_0000 | MAC_GLYPH;
             match i {
-                0 => {
-                    bar(dc, cx - e, cy, cx + e, cy, wdt, argb);
-                }
+                0 => bar(dc, cx - e, cy, cx + e, cy, wdt, argb),
                 1 => {
                     bar(dc, cx - e, cy, cx + e, cy, wdt, argb);
                     bar(dc, cx, cy - e, cx, cy + e, wdt, argb);

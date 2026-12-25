@@ -168,10 +168,6 @@ fn repaint(hwnd: HWND, s: &State) {
 }
 
 impl State {
-    pub(crate) fn slots(&self) -> impl Iterator<Item = Option<(i32, i32)>> + '_ {
-        self.geo.slots.iter().copied()
-    }
-
     pub(crate) fn btn_layout(&self) -> crate::btngeo::BtnLayout {
         let (w, h) = (self.geo.buttons.width() as f32, self.geo.buttons.height() as f32);
         crate::btngeo::compute(self.geo.slots, w, h, self.scale, self.zoomed, self.layout, self.metrics)

@@ -77,12 +77,13 @@ pub fn resolve(b: &Border, focused: bool, bg: u32, phase: f32) -> ([u32; 4], f32
             (cs, if focused { str_base } else { str_base * 0.30 })
         }
         Effect::Glass => {
+            // Neutral smoked/alabaster frosted glass matching the title bar's backdrop (unless user enables Aurora).
             let cs = if b.aurora {
-                aurora_corners(if focused { 0.72 } else { 0.30 })
-            } else if focused {
-                gradient_corners(b.active, b.secondary, b.angle)
+                aurora_corners(if focused { 0.52 } else { 0.22 })
             } else {
-                [theme::mix(bg, b.inactive, 0.7); 4]
+                // Blend subtle active tint into neutral base `bg` so border and Mica title bar fuse seamlessly!
+                let base = if focused { theme::mix(bg, b.active, 0.14) } else { bg };
+                [base; 4]
             };
             (cs, if focused { str_base } else { str_base * 0.55 })
         }
@@ -119,7 +120,7 @@ pub fn halo_px(b: &Border, scale: f32, focused: bool) -> i32 {
     let blur = b.blur.clamp(4.0, 24.0) * scale;
     match b.effect {
         Effect::Solid | Effect::Gradient | Effect::Rainbow => 0,
-        Effect::Glass => (3.0 * scale).round().max(2.0) as i32,
+        Effect::Glass => if focused { (b.blur.clamp(6.0, 18.0) * 0.75 * scale).round().max(6.0) as i32 } else { (5.0 * scale).round().max(4.0) as i32 },
         Effect::Glow => if focused { blur.round() as i32 } else { (blur * 0.35).round() as i32 }.max(2),
         Effect::Pulse => if focused { blur.round() as i32 } else { 0 },
         Effect::Shadow => if focused { blur.round() as i32 } else { (blur * 0.55).round() as i32 }.max(4),
@@ -165,6 +166,6 @@ mod tests {
         b.effect = Effect::Shadow;
         assert!(halo_px(&b, 1.0, true) >= 10);
         b.effect = Effect::Glass;
-        assert_eq!(halo_px(&b, 1.0, true), 3);
+        assert!(halo_px(&b, 1.0, true) >= 6);
     }
 }

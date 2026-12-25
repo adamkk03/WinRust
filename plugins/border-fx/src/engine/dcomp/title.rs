@@ -39,6 +39,8 @@ pub struct TitleSpec<'a> {
     pub bar_bg: Option<BarBgKey>,
     /// True to show the shared world-locked blurred live/static wallpaper Mica surface behind `bg_vis`.
     pub mica: bool,
+    /// True when an injected real-time DWM `GlassStrip` sits behind `Host` (keeps `bg_vis` translucent without opaque Mica).
+    pub true_glass: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,7 +140,7 @@ impl TitleVisual {
             },
         }
         let want_bg = match spec.bar_bg {
-            Some(mut k) => { k.mica = self.mica_bounds.is_some(); BgKind::Styled(k) }
+            Some(mut k) => { k.mica = self.mica_bounds.is_some() || spec.true_glass; BgKind::Styled(k) }
             None => BgKind::Solid(spec.colors.bg),
         };
         if self.bg_kind != Some(want_bg) {
@@ -325,6 +327,7 @@ mod tests {
             scale: 1.25,
             bar_bg: None,
             mica: false,
+            true_glass: false,
         };
         assert!(tv.update(&mut dev, 2.0, 2.0, &spec));
         assert!(tv.fast_layout(2.0, 2.0, Rect { left: 10, top: 10, right: 710, bottom: 42 }, 520));

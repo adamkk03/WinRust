@@ -136,7 +136,8 @@ fn worker_loop(shared: Arc<Shared>, target: isize, msg: u32) {
     }
 }
 
-/// Fast 3-pass separable O(N) box blur (Gaussian approximation), forcing full opacity (`alpha = 0xFF`).
+/// Fast 3-pass separable O(N) box blur (Gaussian approximation) + subtle Fluent/Tahoe vibrancy boost so blurred
+/// wallpaper colours stay luminous instead of turning muddy grey, forcing full opacity (`alpha = 0xFF`).
 pub fn box_blur(px: &mut [u32], w: usize, h: usize, radius: usize) {
     if w == 0 || h == 0 || radius == 0 || px.len() < w * h { return; }
     let mut tmp = vec![0u32; w * h];
@@ -174,6 +175,17 @@ pub fn box_blur(px: &mut [u32], w: usize, h: usize, radius: usize) {
             }
         }
     }
+    boost_vibrancy(px, 1.24);
+}
+
+/// Subtle saturation boost (keeps neutral greys untouched while making blurred wallpaper tints lush like Mica/Tahoe).
+fn boost_vibrancy(px: &mut [u32], sat: f32) {
+    for p in px.iter_mut() {
+        let (r, g, b) = (((*p >> 16) & 255) as f32, ((*p >> 8) & 255) as f32, (*p & 255) as f32);
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        let ch = |v: f32| (luma + (v - luma) * sat).clamp(0.0, 255.0).round() as u32;
+        *p = 0xFF00_0000 | (ch(r) << 16) | (ch(g) << 8) | ch(b);
+    }
 }
 
 /// Smooth temporal blend (`prev = prev * (1 - alpha) + next * alpha`) for calm live-wallpaper motion.
@@ -193,10 +205,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn box_blur_preserves_solid_color_and_forces_opaque_alpha() {
-        let mut px = vec![0x0040_80C0; 16 * 12];
+    fn box_blur_preserves_solid_grey_and_forces_opaque_alpha() {
+        let mut px = vec![0x0080_8080; 16 * 12];
         box_blur(&mut px, 16, 12, 3);
-        assert!(px.iter().all(|&p| p == 0xFF40_80C0));
+        assert!(px.iter().all(|&p| p == 0xFF80_8080));
     }
 
     #[test]

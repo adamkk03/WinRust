@@ -6,6 +6,7 @@ mod bar_paint;
 mod buttons;
 mod buttons_paint;
 mod device;
+mod glass_strip;
 mod ring;
 mod ring_paint;
 mod text;

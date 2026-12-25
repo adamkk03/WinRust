@@ -75,25 +75,33 @@ pub fn paint(dc: HDC, px: &mut [u32], w: i32, h: i32, s: &State) -> bool {
     true
 }
 
-/// Subtle resting pill fill (ARGB) for the cooked-up `Centered` design when a button is not hovered or coloured.
+/// Subtle frosted keycap fill (ARGB) for the `Centered` / Liquid Glass design when a button is resting.
 pub(crate) fn centered_rest_fill(s: &State) -> Option<u32> {
     if s.layout != crate::config::ButtonLayout::Centered {
         return None;
     }
-    let a: u32 = if s.focused { 0x12 } else { 0x0B };
-    let rgb = if s.colors.dark { 0xFF_FFFF } else { 0x00_0000 };
+    let (a, rgb): (u32, u32) = if s.colors.dark {
+        (if s.focused { 0x18 } else { 0x0E }, 0xFF_FFFF)
+    } else {
+        (if s.focused { 0x10 } else { 0x08 }, 0x00_0000)
+    };
     Some((a << 24) | rgb)
 }
 
-/// Crisp 1 px inner specular rim (ARGB) for the `Centered` preset (on resting pills and active coloured/hovered pills).
+/// Crisp 1 px inner specular rim (ARGB) for the `Centered` / Liquid Glass preset (adapts to dark & light modes).
 pub(crate) fn centered_rim(s: &State, i: usize, has_fill: bool) -> Option<u32> {
     if s.layout != crate::config::ButtonLayout::Centered || s.disabled[i] {
         return None;
     }
     let hot = s.hot == Some(i);
     let bright = (s.mac_colored && (s.mac_always || hot)) || (!s.mac_colored && i == 2 && hot);
-    let a: u32 = if bright { 0x36 } else if has_fill { 0x22 } else if s.focused { 0x1A } else { 0x10 };
-    let rgb = if bright || s.colors.dark { 0xFF_FFFF } else { 0x00_0000 };
+    let (a, rgb): (u32, u32) = if bright {
+        (0x3C, 0xFF_FFFF)
+    } else if s.colors.dark {
+        (if has_fill { 0x28 } else if s.focused { 0x20 } else { 0x12 }, 0xFF_FFFF)
+    } else {
+        (if has_fill { 0x24 } else if s.focused { 0x18 } else { 0x10 }, 0x00_0000)
+    };
     Some((a << 24) | rgb)
 }
 
@@ -136,37 +144,34 @@ fn paint_windows(dc: HDC, w: i32, h: i32, s: &State) -> bool {
     true
 }
 
-/// macOS traffic-light colours (close, minimize, maximize), and their neutral grey.
-pub(crate) const MAC_DOTS: [u32; 3] = [0xFF5F57, 0xFEBC2E, 0x28C840];
+/// macOS traffic-light colours in slot order `(minimize = amber, maximize = green, close = red)` + unfocused grey.
+pub(crate) const MAC_DOTS: [u32; 3] = [0xFEBC2E, 0x28C840, 0xFF5F57];
 pub(crate) const MAC_GREY: u32 = 0x5A5A5E;
 pub(crate) const MAC_GLYPH: u32 = 0x4D0000; // the dark symbol shown inside a dot on hover
 
-/// macOS style: three coloured dots. On hover the whole group shows its symbols; a disabled dot is greyed.
-fn paint_mac(cv: &paint::Canvas, _w: i32, h: i32, s: &State) -> Option<()> {
+/// macOS style: three coloured dots aligned via `btngeo`. On hover the whole group shows its symbols.
+fn paint_mac(cv: &paint::Canvas, w: i32, h: i32, s: &State) -> Option<()> {
     use crate::config::MacColor;
     let c = s.colors;
     cv.clear(0xFF00_0000 | c.bg);
+    let bl = crate::btngeo::compute(s.geo.slots, w as f32, h as f32, s.scale, s.zoomed, s.layout, s.metrics);
     let group_hot = s.hot.is_some();
     let coloured = match s.mac_color {
-        MacColor::Always => true,
+        MacColor::Always => s.focused || group_hot,
         MacColor::OnHover => group_hot,
         MacColor::Never => false,
     };
-    let d = (h as f32 * 0.42).min(14.0 * s.scale); // dot diameter
-    for (i, slot) in s.slots().enumerate() {
-        let Some((x0, x1)) = slot else { continue };
-        let cx = (x0 + x1) as f32 / 2.0;
-        let cy = h as f32 / 2.0;
+    for (i, slot) in bl.rects.iter().enumerate() {
+        let Some(br) = *slot else { continue };
+        let d = (br.r - br.l).min(br.b - br.t);
+        let (cx, cy) = ((br.l + br.r) * 0.5, (br.t + br.b) * 0.5);
         let fill = if s.disabled[i] || !coloured { MAC_GREY } else { MAC_DOTS[i] };
-        let dot = Box2 { l: cx - d / 2.0, t: cy - d / 2.0, r: cx + d / 2.0, b: cy + d / 2.0 };
-        cv.fill_round(dot, d / 2.0, 0xFF00_0000 | fill)?;
-        // the symbol inside, only while the group is hovered and the button is enabled (as macOS does)
+        let dot = Box2 { l: cx - d * 0.5, t: cy - d * 0.5, r: cx + d * 0.5, b: cy + d * 0.5 };
+        cv.fill_round(dot, d * 0.5, 0xFF00_0000 | fill)?;
         if group_hot && !s.disabled[i] {
             let glyph = [MAC_MIN, MAC_MAX, MAC_CLOSE][i];
-            let r = RECT { left: x0, top: 0, right: x1, bottom: h };
-            let px = (d * 0.7).round() as i32;
-            // text() is on a layered surface; draw straight here via the shared helper
-            mac_glyph(cv, r, glyph, px, 0xFF00_0000 | MAC_GLYPH);
+            let r = RECT { left: (cx - d * 0.5) as i32, top: (cy - d * 0.5) as i32, right: (cx + d * 0.5) as i32, bottom: (cy + d * 0.5) as i32 };
+            mac_glyph(cv, r, glyph, (d * 0.62).round() as i32, 0xFF00_0000 | MAC_GLYPH);
         }
     }
     Some(())

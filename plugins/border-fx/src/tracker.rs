@@ -76,16 +76,17 @@ impl Tracker {
         self.vsync.set_anim(self.cfg.enabled && self.cfg.border.effect.animated());
         self.mica.set_active(self.cfg.enabled && self.cfg.caption.enabled && self.cfg.caption.mica_titlebar && !self.win11, true);
         #[cfg(feature = "inject")]
-        self.inject.reconcile(|exe| self.cfg.should_inject(exe));
+        {
+            self.inject.reconcile(|exe| self.cfg.should_inject(exe));
+            if !self.cfg.enabled || !self.cfg.inject.enabled || !self.cfg.inject.true_glass { self.inject.clear_all_glass(); }
+        }
         self.update_all();
     }
 
     /// Uploads a freshly blurred live/static wallpaper frame to the shared GPU Mica surface (all windows update at once).
     pub fn tick_mica(&mut self) {
         if let Some(frame) = self.mica.take_latest() {
-            if self.engine.update_mica(&frame) {
-                self.update_all();
-            }
+            if self.engine.update_mica(&frame) { self.update_all(); }
         }
     }
 
@@ -186,24 +187,17 @@ impl Tracker {
         }
         let f = self.facts.get_mut(&key).unwrap();
         if frame == f.frame { return; }
-        let zoomed = unsafe { IsZoomed(hwnd) } != 0;
-        let dpi = winfacts::dpi(hwnd);
+        let (zoomed, dpi) = (unsafe { IsZoomed(hwnd) } != 0, winfacts::dpi(hwnd));
         if zoomed != f.zoomed || dpi != f.dpi || (self.cfg.filters.skip_fullscreen && !zoomed && geometry::is_fullscreen_rect(hwnd, frame)) {
             self.update(hwnd);
             return;
         }
         let geo = match f.geo {
-            Some((d, z, Some(g), dis)) => {
-                let ng = g.for_frame(frame);
-                f.geo = Some((d, z, Some(ng), dis));
-                Some(ng)
-            }
+            Some((d, z, Some(g), dis)) => { let ng = g.for_frame(frame); f.geo = Some((d, z, Some(ng), dis)); Some(ng) }
             _ => None,
         };
         f.frame = frame;
-        if !self.engine.fast_move(hwnd, frame, geo.filter(|_| f.want_caption)) {
-            self.update(hwnd);
-        }
+        if !self.engine.fast_move(hwnd, frame, geo.filter(|_| f.want_caption)) { self.update(hwnd); }
     }
 
     fn apply_frame(&mut self, hwnd: HWND, key: isize, frame: Rect, facts: &rule::WindowFacts, drivable: bool) {
@@ -238,9 +232,21 @@ impl Tracker {
             }
         }
 
+        let true_glass = {
+            #[cfg(feature = "inject")]
+            {
+                let want_tg = want_caption && self.cfg.inject.enabled && self.cfg.inject.true_glass
+                    && (self.cfg.border.effect == crate::config::Effect::Glass || self.cfg.caption.mica_titlebar);
+                self.inject.sync_glass(hwnd, want_tg, geo.map(|g| g.bar.bottom))
+            }
+            #[cfg(not(feature = "inject"))]
+            { false }
+        };
+
         self.engine.apply(&DecorInput {
             hwnd, frame, scale, dpi, focused, zoomed: facts.maximized, win11: self.win11, border, want_border,
-            caption: self.cfg.caption, geo, disabled, want_caption, title: &title, icon, colors, anim_phase: self.anim_phase,
+            caption: self.cfg.caption, geo, disabled, want_caption, title: &title, icon, colors,
+            anim_phase: self.anim_phase, true_glass,
         });
 
         let f = self.facts.get_mut(&key).unwrap();
@@ -251,11 +257,7 @@ impl Tracker {
         }
     }
 
-    pub fn focus(&mut self, hwnd: HWND) {
-        self.foreground = hwnd as isize;
-        self.update_all();
-        self.update(hwnd);
-    }
+    pub fn focus(&mut self, hwnd: HWND) { self.foreground = hwnd as isize; self.update_all(); self.update(hwnd); }
 
     pub fn update_all(&mut self) {
         for k in self.facts.keys().copied().collect::<Vec<_>>() {
@@ -265,15 +267,15 @@ impl Tracker {
     }
 
     pub fn restack_all(&mut self) {
-        for k in self.facts.keys().copied().collect::<Vec<_>>() {
-            self.engine.restack(k as HWND);
-        }
+        for k in self.facts.keys().copied().collect::<Vec<_>>() { self.engine.restack(k as HWND); }
     }
 
     pub fn hide(&mut self, hwnd: HWND) {
         self.stop_drag_if(hwnd);
         let key = hwnd as isize;
         if let Some(f) = self.facts.get_mut(&key) { f.active = false; }
+        #[cfg(feature = "inject")]
+        self.inject.set_glass(hwnd, None);
         self.samples.on_hide(key);
         self.engine.remove(hwnd);
     }
@@ -282,9 +284,7 @@ impl Tracker {
         self.stop_drag_if(hwnd);
         let key = hwnd as isize;
         self.engine.forget(hwnd);
-        self.facts.remove(&key);
-        self.infos.remove(&key);
-        self.samples.remove(key);
+        self.facts.remove(&key); self.infos.remove(&key); self.samples.remove(key);
         #[cfg(feature = "inject")]
         self.inject.forget_dead();
     }
@@ -293,8 +293,6 @@ impl Tracker {
 impl Drop for Tracker {
     fn drop(&mut self) {
         self.vsync.stop();
-        for (&k, f) in &self.facts {
-            if let Some(c) = f.native { native::restore(k as HWND, c); }
-        }
+        for (&k, f) in &self.facts { if let Some(c) = f.native { native::restore(k as HWND, c); } }
     }
 }

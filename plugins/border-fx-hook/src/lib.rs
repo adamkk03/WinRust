@@ -9,6 +9,7 @@
 //!
 //! This crate is entirely separate from border-fx and only built when injection is wanted, so a PR can leave it out.
 
+mod glass;
 mod ipc;
 mod subclass;
 

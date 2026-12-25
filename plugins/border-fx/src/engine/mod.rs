@@ -61,6 +61,8 @@ pub struct DecorInput<'a> {
     pub colors: Colors,
     /// Animation phase in `0.0..1.0` for `Effect::Pulse` / `Effect::Rainbow` (0.0 for static effects).
     pub anim_phase: f32,
+    /// True when this window's native caption strip is clipped by `border-fx-hook` for real-time DWM True Glass.
+    pub true_glass: bool,
 }
 
 /// Renders and keeps BorderFX's decor on windows. One engine instance serves every window; it holds the per-window

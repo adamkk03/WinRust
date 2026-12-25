@@ -10,6 +10,7 @@
 use super::bar_paint::BarBgKey;
 use super::buttons::ButtonsVisual;
 use super::device::Devices;
+use super::glass_strip::GlassStrip;
 use super::ring::RingVisual;
 use super::title::{TitleSpec, TitleVisual};
 use crate::capgeo::Geo;
@@ -69,6 +70,7 @@ pub struct Host {
     inner_clip: IDCompositionRectangleClip,
     title: Option<TitleVisual>,
     buttons: Option<ButtonsVisual>,
+    glass_strip: Option<GlassStrip>,
     pad: i32,
     halo: i32,
     edge: i32,
@@ -119,7 +121,7 @@ impl Host {
         match make() {
             Ok((_target, root, outer_clip, ring, caption_root, inner_clip)) => Some(Host {
                 hwnd, _target, root, outer_clip, ring, caption_root, inner_clip,
-                title: None, buttons: None, pad: 0, halo: 0, edge: 0, outer_radius: 0.0, inner_radius: 0.0,
+                title: None, buttons: None, glass_strip: None, pad: 0, halo: 0, edge: 0, outer_radius: 0.0, inner_radius: 0.0,
                 center_top: false, border_on_top: false, has_border: false, rect: Rect::default(), visible: false,
             }),
             Err(_) => { unsafe { DestroyWindow(hwnd) }; None }
@@ -179,6 +181,7 @@ impl Host {
                 on_top = input.caption.button_layout == ButtonLayout::Native;
                 self.center_top = input.caption.button_layout == ButtonLayout::Centered
                     && !input.caption.mica_titlebar
+                    && !input.true_glass
                     && look.effect == crate::config::Effect::Solid
                     && (look.argb & 0x00FF_FFFF) == (input.colors.bg & 0x00FF_FFFF);
                 if !self.ring.update(dev, w, h, look) { ok = false; }
@@ -212,10 +215,19 @@ impl Host {
                         }
                     }
                 }
+                if input.true_glass {
+                    if self.glass_strip.is_none() { self.glass_strip = GlassStrip::new(); }
+                    if let Some(gs) = self.glass_strip.as_mut() {
+                        gs.place(input.hwnd, g.bar, self.inner_radius.round() as i32, input.scale, input.zoomed);
+                    }
+                } else {
+                    self.glass_strip = None;
+                }
                 if let Some(t) = self.title.as_mut() {
-                    let mica = input.caption.mica_titlebar && dev.mica().is_some();
-                    let bar_bg = BarBgKey::from_look(title_look.as_ref(), input.colors.bg, input.focused, input.colors.dark, mica);
-                    let spec = TitleSpec { bar: g.bar, title_w: g.title().width(), text: input.title, icon: input.icon, focused: input.focused, colors: input.colors, scale: input.scale, bar_bg, mica };
+                    let tg = input.true_glass && self.glass_strip.is_some();
+                    let mica = !tg && input.caption.mica_titlebar && dev.mica().is_some();
+                    let bar_bg = BarBgKey::from_look(title_look.as_ref(), input.colors.bg, input.focused, input.colors.dark, mica || tg);
+                    let spec = TitleSpec { bar: g.bar, title_w: g.title().width(), text: input.title, icon: input.icon, focused: input.focused, colors: input.colors, scale: input.scale, bar_bg, mica, true_glass: tg };
                     if !t.update(dev, (g.bar.left - r.left) as f32, (g.bar.top - r.top) as f32, &spec) { ok = false; }
                 } else { ok = false; }
                 if let Some(b) = self.buttons.as_mut() {
@@ -223,6 +235,7 @@ impl Host {
                 } else { ok = false; }
             }
             None => {
+                self.glass_strip = None;
                 if let Some(b) = self.buttons.take() { let _ = unsafe { self.caption_root.RemoveVisual(b.visual()) }; }
                 if let Some(t) = self.title.take() { let _ = unsafe { self.caption_root.RemoveVisual(t.visual()) }; }
             }
@@ -232,63 +245,42 @@ impl Host {
 
     /// Zero-paint resize fast path: moves the single host window and updates clips, 9-slice, title, and buttons atomically.
     pub fn fast_move(&mut self, frame: Rect, cap_geo: Option<Geo>) -> bool {
-        if cap_geo.is_some() != self.title.is_some() {
-            return false;
-        }
-        let r = Rect {
-            left: frame.left - self.pad,
-            top: frame.top - self.pad,
-            right: frame.right + self.pad,
-            bottom: frame.bottom + self.pad,
-        };
+        if cap_geo.is_some() != self.title.is_some() { return false; }
+        let r = Rect { left: frame.left - self.pad, top: frame.top - self.pad, right: frame.right + self.pad, bottom: frame.bottom + self.pad };
         let (w, h) = (r.width(), r.height());
-        if w <= 0 || h <= 0 {
-            return false;
-        }
+        if w <= 0 || h <= 0 { return false; }
         if let Some(raw_g) = cap_geo {
             let g = self.effective_geo(raw_g, r.top);
             let (Some(t), Some(b)) = (self.title.as_mut(), self.buttons.as_mut()) else { return false };
-            let lx = (g.bar.left - r.left) as f32;
-            let ly = (g.bar.top - r.top) as f32;
-            if !t.fast_layout(lx, ly, g.bar, g.title().width()) {
-                return false;
-            }
-            if !b.fast_move(r.left, r.top, g) {
-                return false;
-            }
+            if !t.fast_layout((g.bar.left - r.left) as f32, (g.bar.top - r.top) as f32, g.bar, g.title().width()) { return false; }
+            if !b.fast_move(r.left, r.top, g) { return false; }
+            if let Some(gs) = self.glass_strip.as_mut() { gs.fast_move(g.bar); }
         }
         if r != self.rect {
             unsafe { SetWindowPos(self.hwnd, null_mut(), r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
             self.rect = r;
         }
         self.update_clips(w, h);
-        if self.has_border {
-            self.ring.layout(w, h);
-        }
+        if self.has_border { self.ring.layout(w, h); }
         true
     }
 
-    /// Stacks this host right above `below`, and the invisible button catcher (if any) right above the host.
+    /// Stacks `glass_strip` (if any) above `below`, then this host above that, then the invisible button catcher on top.
     pub fn stack_above(&mut self, below: HWND) {
+        let base = self.glass_strip.as_mut().map_or(below, |gs| gs.stack_above(below));
         unsafe {
-            let prev = GetWindow(below, GW_HWNDPREV);
+            let prev = GetWindow(base, GW_HWNDPREV);
             if prev != self.hwnd || !self.visible {
                 let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-                if prev == self.hwnd {
-                    flags |= SWP_NOZORDER;
-                }
+                if prev == self.hwnd { flags |= SWP_NOZORDER; }
                 SetWindowPos(self.hwnd, if prev.is_null() { HWND_TOP } else { prev }, 0, 0, 0, 0, flags);
                 self.visible = true;
             }
         }
-        if let Some(b) = self.buttons.as_mut() {
-            b.stack_above(self.hwnd);
-        }
+        if let Some(b) = self.buttons.as_mut() { b.stack_above(self.hwnd); }
     }
 }
 
 impl Drop for Host {
-    fn drop(&mut self) {
-        unsafe { DestroyWindow(self.hwnd) };
-    }
+    fn drop(&mut self) { unsafe { DestroyWindow(self.hwnd) }; }
 }

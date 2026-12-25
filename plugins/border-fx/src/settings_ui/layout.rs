@@ -1,7 +1,7 @@
 //! Pure DPI-scaled card layout and hit-testing for BorderFX's settings window (debug/dev panel; schema mirrors
 //! `border-fx.txt` so it folds cleanly into WinRust's future extension system).
 
-use crate::config::{ButtonLayout, Effect};
+use crate::config::{ButtonLayout, ButtonStyle, Effect};
 use crate::presets::PRESETS;
 use crate::settings::{
     ACTIVE_SWATCHES, INACTIVE_SWATCHES, Settings, T_AURORA, T_DARK_NATIVE, T_ENABLED, T_FOLLOW_STYLE, T_MAC_ALWAYS,
@@ -9,7 +9,7 @@ use crate::settings::{
     T_VSYNC_PACER,
 };
 #[cfg(feature = "inject")]
-use crate::settings::{T_INJECT_ALL, T_INJECT_ENABLED};
+use crate::settings::{T_INJECT_ALL, T_INJECT_ENABLED, T_INJECT_TRUE_GLASS};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BoxI { pub l: i32, pub t: i32, pub r: i32, pub b: i32 }
@@ -31,6 +31,7 @@ pub enum Hit {
     Swatch(SwatchRole, u32),
     Theme(usize),
     Effect(Effect),
+    ButtonStyle(ButtonStyle),
     ButtonLayout(ButtonLayout),
     SaveBtnPreset,
     LoadBtnPreset,
@@ -179,6 +180,13 @@ pub fn build(w: i32, scale: f32, s: &Settings, live: &LiveInfo) -> Layout {
         y += row_h;
     }
     let btn_dim = !s.enabled || !s.replace_titlebars;
+    let bs_entries = [
+        ("Glyphs", s.button_style == ButtonStyle::Windows, false, Hit::ButtonStyle(ButtonStyle::Windows)),
+        ("macOS Dots", s.button_style == ButtonStyle::Mac, false, Hit::ButtonStyle(ButtonStyle::Mac)),
+    ];
+    let (bspills, _) = pill_grid(item_r - sc(180.0), item_r, y + (row_h - sc(24.0)) / 2, sc(24.0), sc(6.0), 2, &bs_entries);
+    items.push(Item { rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h }, kind: ItemKind::Pills { label: Some("Button kind"), pills: bspills }, dim: btn_dim });
+    y += row_h;
     let bl_entries: Vec<_> = ButtonLayout::ALL.iter().map(|&bl| (bl.label(), s.button_layout == bl, false, Hit::ButtonLayout(bl))).collect();
     let (bpills, _) = pill_grid(item_r - sc(264.0), item_r, y + (row_h - sc(24.0)) / 2, sc(24.0), sc(4.0), 4, &bl_entries);
     items.push(Item { rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h }, kind: ItemKind::Pills { label: Some("Buttons"), pills: bpills }, dim: btn_dim });
@@ -220,8 +228,8 @@ pub fn build(w: i32, scale: f32, s: &Settings, live: &LiveInfo) -> Layout {
         let (c4_hdr, c4_top) = (y, y + sec_h);
         y = c4_top;
         let badge = Some(if live.dll_ok { format!("DLL ready · {} hooked", live.hooked_count) } else { "DLL missing".into() });
-        for idx in [T_INJECT_ENABLED, T_INJECT_ALL] {
-            let dim = !s.enabled || (!s.inject_enabled && idx == T_INJECT_ALL);
+        for idx in [T_INJECT_ENABLED, T_INJECT_ALL, T_INJECT_TRUE_GLASS] {
+            let dim = !s.enabled || (!s.inject_enabled && idx != T_INJECT_ENABLED);
             items.push(Item { rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h }, kind: ItemKind::Toggle { idx, switch: mk_switch(y) }, dim });
             y += row_h;
         }

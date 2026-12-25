@@ -93,21 +93,23 @@ fn paint(dc: &ID2D1DeviceContext, ox: f32, oy: f32, w: f32, h: f32, k: BarBgKey)
         1 => (if k.focused { 0.44 } else { 0.18 }) * st,                   // Gradient / Aurora
         2 | 5 => (if k.focused { 0.42 } else { 0.14 }) * st,               // Glow / Pulse
         3 => if k.focused { 0.08 } else { 0.04 },                          // Shadow (subtle elevated tone)
-        4 => (if k.focused { 0.36 } else { 0.16 }) * st,                   // Glass
+        4 => (if k.focused { 0.22 } else { 0.10 }) * st,                   // Modern Liquid Glass: clean neutral frost
         _ => (if k.focused { 0.36 } else { 0.14 }) * st,                   // Rainbow
     };
     let c0 = theme::mix(k.bg, k.left, tint);
     let c1 = theme::mix(k.bg, k.right, tint);
 
-    // When Mica wallpaper sits underneath, keep this layer translucent so the blurred live wallpaper shines through!
+    // When Mica / True Glass sits underneath, match the border's exact frost opacity for one unified pane!
     let base_a = if !k.mica {
         1.0
     } else {
         match k.effect {
-            4 => if k.focused { 0.36 } else { 0.58 },        // Liquid Glass: vivid frosted wallpaper
-            1 | 6 => if k.focused { 0.56 } else { 0.74 },    // Gradient / Aurora / Rainbow
-            2 | 5 => if k.focused { 0.58 } else { 0.76 },    // Glow / Pulse
-            _ => if k.focused { 0.66 } else { 0.82 },        // Classic Win11 Mica frost
+            4 => if k.dark {
+                if k.focused { 0.48 } else { 0.68 }
+            } else if k.focused { 0.62 } else { 0.78 },
+            1 | 6 => if k.focused { 0.56 } else { 0.74 },
+            2 | 5 => if k.focused { 0.58 } else { 0.76 },
+            _ => if k.focused { 0.68 } else { 0.84 },
         }
     };
 
@@ -138,17 +140,22 @@ fn paint(dc: &ID2D1DeviceContext, ox: f32, oy: f32, w: f32, h: f32, k: BarBgKey)
             unsafe { dc.FillRectangle(&rect, &fade) };
         }
         4 => {
-            // Liquid Glass: crisp frosted upper highlight band + soft bottom refraction divider.
-            let glass = lin_brush(
+            // Modern Liquid Glass (Tahoe / VisionOS / Fluent 2): smooth top luminance wash (NO 50% Vista stripe!)
+            // + razor-sharp 1 px top specular highlight + hairline bottom separator.
+            let wash = lin_brush(
                 dc, (ox, oy), (ox, oy + h),
                 &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: col(sheen, 0.20 * st) },
-                    D2D1_GRADIENT_STOP { position: 0.48, color: col(sheen, 0.06 * st) },
-                    D2D1_GRADIENT_STOP { position: 0.52, color: col(0x000000, 0.06 * st) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: col(k.bg, 0.28 * settle_mul) },
+                    D2D1_GRADIENT_STOP { position: 0.0, color: col(0xFFFFFF, if k.dark { 0.12 * st } else { 0.42 * st }) },
+                    D2D1_GRADIENT_STOP { position: 0.35, color: col(0xFFFFFF, if k.dark { 0.03 * st } else { 0.14 * st }) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: col(k.bg, 0.18 * settle_mul) },
                 ],
             )?;
-            unsafe { dc.FillRectangle(&rect, &glass) };
+            unsafe { dc.FillRectangle(&rect, &wash) };
+            // 1 px subtle bottom edge separator so glass title bar transitions crisply into the app body.
+            let sep = D2D_RECT_F { left: ox, top: oy + h - 1.0, right: ox + w, bottom: oy + h };
+            if let Ok(br) = unsafe { dc.CreateSolidColorBrush(&col(if k.dark { 0xFFFFFF } else { 0x000000 }, 0.09), None) } {
+                unsafe { dc.FillRectangle(&sep, &br) };
+            }
         }
         3 => {
             // Shadow: calm architectural top sheen + subtle bottom lift.

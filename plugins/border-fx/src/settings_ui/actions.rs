@@ -96,6 +96,14 @@ pub(super) fn apply_hit(s: &mut Settings, hit: Hit) {
             s.effect = e;
             if e != crate::config::Effect::Solid { s.follow_style = false; }
         }
+        Hit::ButtonStyle(bs) => {
+            s.button_style = bs;
+            if bs == crate::config::ButtonStyle::Mac {
+                s.btn = crate::config::ButtonMetrics { width: 14, height: 14, spacing: 8, radius: 7, margin: 11 };
+            } else {
+                s.btn = s.button_layout.preset();
+            }
+        }
         Hit::ButtonLayout(bl) => {
             s.button_layout = bl;
             s.btn = bl.preset();

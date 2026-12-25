@@ -224,6 +224,8 @@ pub struct Inject {
     pub enabled: bool,
     /// When true (and `enabled`), inject every allowed non-protected, non-denied app instead of only `allow_exe`.
     pub inject_all: bool,
+    /// Strip native Win32 caption chrome inside hooked apps and apply real-time DWM behind-window glass blur.
+    pub true_glass: bool,
     /// Lower-cased exe names allowed to be injected. Empty + `!inject_all` = nothing is injected.
     pub allow_exe: Vec<String>,
     /// If set, inject ONLY this one lower-cased exe and ignore `allow_exe`/`inject_all` -- the single-app test mode.

@@ -1,7 +1,7 @@
 //! User-facing BorderFX settings, saved in WinRust's flat `key=value` format (`%ProgramData%\WinRust\border-fx.txt`)
 //! so WinRust's future extension system can read and drive the exact same file without migration.
 
-use crate::config::{ButtonLayout, ButtonMetrics, Effect};
+use crate::config::{ButtonLayout, ButtonMetrics, ButtonStyle, Effect};
 use std::fmt::Write as _;
 
 /// One on/off setting: its file key, UI section, and accessor pair.
@@ -61,6 +61,7 @@ pub struct Settings {
     pub vsync_pacer: bool,
     pub mac_colored_buttons: bool,
     pub mac_always_colored: bool,
+    pub button_style: ButtonStyle,
     pub button_layout: ButtonLayout,
     pub btn: ButtonMetrics,
     pub saved_btn: Option<ButtonMetrics>,
@@ -73,6 +74,8 @@ pub struct Settings {
     #[cfg(feature = "inject")]
     pub inject_all: bool,
     #[cfg(feature = "inject")]
+    pub inject_true_glass: bool,
+    #[cfg(feature = "inject")]
     pub inject_allow_exe: Vec<String>,
 }
 
@@ -83,12 +86,14 @@ impl Default for Settings {
             active_color: 0x5B8DEF, secondary_color: 0x8B5CF6, inactive_color: 0x2E2E32, blur: 14, strength: 80,
             replace_titlebars: true, style_titlebar: true, mica_titlebar: true, dark_native: true, skip_fullscreen: true, vsync_pacer: true,
             mac_colored_buttons: false, mac_always_colored: false,
-            button_layout: ButtonLayout::Centered, btn: ButtonLayout::Centered.preset(), saved_btn: None,
+            button_style: ButtonStyle::Windows, button_layout: ButtonLayout::Centered, btn: ButtonLayout::Centered.preset(), saved_btn: None,
             width: 2, radius: 8, deny_exe: Vec::new(),
             #[cfg(feature = "inject")]
             inject_enabled: false,
             #[cfg(feature = "inject")]
             inject_all: false,
+            #[cfg(feature = "inject")]
+            inject_true_glass: true,
             #[cfg(feature = "inject")]
             inject_allow_exe: Vec::new(),
         }
@@ -112,6 +117,8 @@ pub const T_VSYNC_PACER: usize = 11;
 pub const T_INJECT_ENABLED: usize = 12;
 #[cfg(feature = "inject")]
 pub const T_INJECT_ALL: usize = 13;
+#[cfg(feature = "inject")]
+pub const T_INJECT_TRUE_GLASS: usize = 14;
 
 pub const TOGGLES: &[Toggle] = &[
     Toggle { key: "enabled", label: "Show borders", get: |s| s.enabled, set: |s, v| s.enabled = v },
@@ -130,6 +137,8 @@ pub const TOGGLES: &[Toggle] = &[
     Toggle { key: "inject_enabled", label: "In-frame DLL injection", get: |s| s.inject_enabled, set: |s, v| s.inject_enabled = v },
     #[cfg(feature = "inject")]
     Toggle { key: "inject_all", label: "Inject all allowed apps", get: |s| s.inject_all, set: |s, v| s.inject_all = v },
+    #[cfg(feature = "inject")]
+    Toggle { key: "inject_true_glass", label: "True glass title bars (injected)", get: |s| s.inject_true_glass, set: |s, v| s.inject_true_glass = v },
 ];
 
 fn parse_hex_rgb(s: &str) -> Option<u32> {
@@ -181,6 +190,7 @@ impl Settings {
                 "active_color" => if let Some(c) = parse_hex_rgb(v) { s.active_color = c; },
                 "secondary_color" => if let Some(c) = parse_hex_rgb(v) { s.secondary_color = c; },
                 "inactive_color" => if let Some(c) = parse_hex_rgb(v) { s.inactive_color = c; },
+                "button_style" => s.button_style = ButtonStyle::parse(v),
                 "button_layout" => s.button_layout = ButtonLayout::parse(v),
                 "btn_width" => if let Ok(x) = v.parse::<u32>() { s.btn.width = x.clamp(BTN_WIDTH_RANGE.0, BTN_WIDTH_RANGE.1); has_w = true; },
                 "btn_height" => if let Ok(x) = v.parse::<u32>() { s.btn.height = x.clamp(BTN_HEIGHT_RANGE.0, BTN_HEIGHT_RANGE.1); has_h = true; },
@@ -216,6 +226,7 @@ impl Settings {
         let _ = writeln!(out, "active_color={:06X}", self.active_color & 0xFF_FFFF);
         let _ = writeln!(out, "secondary_color={:06X}", self.secondary_color & 0xFF_FFFF);
         let _ = writeln!(out, "inactive_color={:06X}", self.inactive_color & 0xFF_FFFF);
+        let _ = writeln!(out, "button_style={}", self.button_style.name());
         let _ = writeln!(out, "button_layout={}", self.button_layout.name());
         let _ = writeln!(out, "btn_width={}", self.btn.width);
         let _ = writeln!(out, "btn_height={}", self.btn.height);
@@ -248,40 +259,24 @@ impl Settings {
 
     /// Lays `self` over a [`Config`].
     pub fn apply_to(&self, cfg: &mut crate::config::Config) {
-        use crate::config::{ButtonStyle, MacColor};
-        cfg.enabled = self.enabled;
-        cfg.vsync_pacer = self.vsync_pacer;
-        cfg.border.effect = self.effect;
-        cfg.border.aurora = self.aurora;
-        cfg.border.follow_style = self.follow_style;
-        cfg.border.match_app_color = self.match_app_color;
-        cfg.border.active = self.active_color;
-        cfg.border.secondary = self.secondary_color;
-        cfg.border.inactive = self.inactive_color;
-        cfg.border.width = self.width as f32;
-        cfg.border.radius = self.radius as f32;
-        cfg.border.blur = self.blur as f32;
-        cfg.border.strength = self.strength as f32 / 100.0;
-        cfg.caption.enabled = self.replace_titlebars;
-        cfg.caption.style_titlebar = self.style_titlebar;
-        cfg.caption.mica_titlebar = self.mica_titlebar;
-        cfg.caption.dark_native = self.dark_native;
-        cfg.caption.button_style = ButtonStyle::Windows;
-        cfg.caption.button_layout = self.button_layout;
-        cfg.caption.button_metrics = self.btn;
-        cfg.caption.mac_colored_buttons = self.mac_colored_buttons;
-        cfg.caption.mac_always_colored = self.mac_always_colored;
-        let _ = MacColor::Always;
+        (cfg.enabled, cfg.vsync_pacer) = (self.enabled, self.vsync_pacer);
+        (cfg.border.effect, cfg.border.aurora, cfg.border.follow_style, cfg.border.match_app_color) =
+            (self.effect, self.aurora, self.follow_style, self.match_app_color);
+        (cfg.border.active, cfg.border.secondary, cfg.border.inactive) = (self.active_color, self.secondary_color, self.inactive_color);
+        (cfg.border.width, cfg.border.radius, cfg.border.blur, cfg.border.strength) =
+            (self.width as f32, self.radius as f32, self.blur as f32, self.strength as f32 / 100.0);
+        (cfg.caption.enabled, cfg.caption.style_titlebar, cfg.caption.mica_titlebar, cfg.caption.dark_native) =
+            (self.replace_titlebars, self.style_titlebar, self.mica_titlebar, self.dark_native);
+        (cfg.caption.button_style, cfg.caption.button_layout, cfg.caption.button_metrics) =
+            (self.button_style, self.button_layout, self.btn);
+        (cfg.caption.mac_colored_buttons, cfg.caption.mac_always_colored) = (self.mac_colored_buttons, self.mac_always_colored);
         cfg.filters.skip_fullscreen = self.skip_fullscreen;
         for exe in &self.deny_exe {
-            if !cfg.filters.deny_exe.iter().any(|d| d == exe) {
-                cfg.filters.deny_exe.push(exe.clone());
-            }
+            if !cfg.filters.deny_exe.iter().any(|d| d == exe) { cfg.filters.deny_exe.push(exe.clone()); }
         }
         #[cfg(feature = "inject")]
         {
-            cfg.inject.enabled = self.inject_enabled;
-            cfg.inject.inject_all = self.inject_all;
+            (cfg.inject.enabled, cfg.inject.inject_all, cfg.inject.true_glass) = (self.inject_enabled, self.inject_all, self.inject_true_glass);
             cfg.inject.allow_exe = self.inject_allow_exe.clone();
         }
     }

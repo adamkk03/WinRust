@@ -174,17 +174,17 @@ fn render_ring(
         dc.Clear(Some(&text::color(0)));
     }
 
-    // 1. Soft outer halo shells (Glow / Pulse / Shadow / Glass), excluded from inner hole so zero bleed enters the app.
+    // 1. Soft outer halo shells: ambient dark elevation shadow for Glass & Shadow; coloured bloom for Glow & Pulse.
     if halo > 0.0 {
-        let steps = if l.effect == Effect::Glass { 3 } else { 10 };
+        let steps = if l.effect == Effect::Glass { 8 } else { 10 };
         for s in 0..steps {
-            let t = (s as f32 + 0.5) / steps as f32; // 0 = outermost faint shell, 1 = next to core
+            let t = (s as f32 + 0.5) / steps as f32;
             let exp = halo * (1.0 - t);
             let shell_outer = rr(halo - exp, l.outer_radius + exp);
             let path = ring_path(&factory, &shell_outer, &inner)?;
             let (sfill, alpha) = match l.effect {
                 Effect::Shadow => (Fill::Solid(0x000000), (-(2.9 * (1.0 - t)).powi(2)).exp() * l.strength * 0.12 * shadow_bias),
-                Effect::Glass => (fill, (-(2.4 * (1.0 - t)).powi(2)).exp() * l.strength * 0.14),
+                Effect::Glass => (Fill::Solid(0x000000), (-(3.1 * (1.0 - t)).powi(2)).exp() * l.strength * 0.095 * shadow_bias),
                 _ => (fill, (-(2.4 * (1.0 - t)).powi(2)).exp() * l.strength * 0.14),
             };
             let br = make_brush(dc, sfill, alpha)?;
@@ -192,21 +192,30 @@ fn render_ring(
         }
     }
 
-    // 2. Crisp core border ring.
-    let core_alpha = if l.effect == Effect::Glass { (0.58 + 0.28 * l.strength).min(0.92) } else { 1.0 };
+    // 2. Crisp core border ring (for Glass: semi-translucent neutral frost matching title bar's overlay opacity!).
+    let light_bg = ((l.corners[0] >> 16) & 255) + ((l.corners[0] >> 8) & 255) + (l.corners[0] & 255) > 384;
+    let core_alpha = if l.effect == Effect::Glass {
+        if light_bg { (0.52 + 0.16 * l.strength).min(0.74) } else { (0.44 + 0.16 * l.strength).min(0.66) }
+    } else {
+        1.0
+    };
     let core_path = ring_path(&factory, &core_outer, &inner)?;
     let core_br = make_brush(dc, fill, core_alpha)?;
     unsafe { dc.FillGeometry(&core_path, &core_br, None) };
 
-    // 3. Tactile specular highlights for Glass (liquid bevel) and Glow/Pulse (bright luminous core edge).
+    // 3. Modern Liquid Glass directional 1 px specular rim + outer definition hairline (zero whiteout on light mode!).
     if l.effect == Effect::Glass {
-        let outer_stroke = rr(halo + 0.5, (l.outer_radius - 0.5).max(0.0));
-        let inner_stroke = rr(e - 0.5, (l.inner_radius + 0.5).max(0.0));
-        if let Ok(br) = unsafe { dc.CreateSolidColorBrush(&argb_alpha(0xFFFFFF, spec_alpha * l.strength), None) } {
-            unsafe { dc.DrawRoundedRectangle(&outer_stroke, &br, 1.0, None) };
+        let outer_hair = rr(halo + 0.5, (l.outer_radius - 0.5).max(0.0));
+        let spec_rim = rr(halo + 1.25, (l.outer_radius - 1.25).max(0.0));
+        // Subtle dark outer edge definition prevents light-mode glass from washing out against bright wallpapers.
+        let def_a = if light_bg { 0.18 } else { 0.38 };
+        if let Ok(br) = unsafe { dc.CreateSolidColorBrush(&argb_alpha(0x000000, def_a), None) } {
+            unsafe { dc.DrawRoundedRectangle(&outer_hair, &br, 1.0, None) };
         }
-        if let Ok(br) = unsafe { dc.CreateSolidColorBrush(&argb_alpha(0xFFFFFF, 0.18 * l.strength), None) } {
-            unsafe { dc.DrawRoundedRectangle(&inner_stroke, &br, 1.0, None) };
+        // Directional top-left bright specular catch fading cleanly toward bottom-right (Apple Tahoe / VisionOS style).
+        let spec_mul = if light_bg { 1.35 } else { 0.85 };
+        if let Ok(br) = unsafe { dc.CreateSolidColorBrush(&argb_alpha(0xFFFFFF, (spec_alpha * spec_mul * l.strength).min(0.82)), None) } {
+            unsafe { dc.DrawRoundedRectangle(&spec_rim, &br, 1.0, None) };
         }
     } else if matches!(l.effect, Effect::Glow | Effect::Pulse) {
         let rim = rr(halo + 0.5, (l.outer_radius - 0.5).max(0.0));

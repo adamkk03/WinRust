@@ -16,7 +16,26 @@ pub mod protected;
 pub mod recv;
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    IsWindow, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+};
+
+fn glass_msg() -> u32 {
+    static ID: OnceLock<u32> = OnceLock::new();
+    *ID.get_or_init(|| {
+        let n: Vec<u16> = "WinRustBorderFXGlass".encode_utf16().chain([0]).collect();
+        unsafe { RegisterWindowMessageW(n.as_ptr()) }
+    })
+}
+
+fn send_glass(hwnd: HWND, cut_y: i32) {
+    let msg = glass_msg();
+    if msg == 0 || hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 { return; }
+    let mut out = 0usize;
+    unsafe { SendMessageTimeoutW(hwnd, msg, cut_y.max(0) as usize, 0, SMTO_ABORTIFHUNG, 120, &mut out) };
+}
 
 /// The `COPYDATASTRUCT::dwData` tag that marks a frame packet. MUST match `border-fx-hook`'s `ipc::FRAME_TAG`.
 pub const FRAME_TAG: usize = 0x4246_7846;
@@ -40,6 +59,8 @@ pub struct FramePacket {
 #[derive(Default)]
 pub struct Manager {
     injected: HashMap<u32, injector::Injected>,
+    /// Hooked windows whose native title bar strip is currently clipped (`cut_y`) for True Glass.
+    glass: HashMap<isize, i32>,
 }
 
 impl Manager {
@@ -80,6 +101,46 @@ impl Manager {
         self.injected.len()
     }
 
+    /// Syncs injected True Glass on `hwnd` for one frame (clips native bar when `want` + hooked, else restores).
+    pub fn sync_glass(&mut self, hwnd: HWND, want: bool, bar_bottom: Option<i32>) -> bool {
+        let cut = if want && self.is_hooked(hwnd) {
+            bar_bottom.and_then(|bot| {
+                let mut wr: windows_sys::Win32::Foundation::RECT = unsafe { std::mem::zeroed() };
+                (unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr) } != 0)
+                    .then(|| (bot - wr.top).max(1))
+            })
+        } else {
+            None
+        };
+        self.set_glass(hwnd, cut);
+        cut.is_some()
+    }
+
+    /// Enables (`Some(cut_y)`) or restores (`None`) injected True Glass caption clipping on a hooked window.
+    pub fn set_glass(&mut self, hwnd: HWND, cut_y: Option<i32>) {
+        let key = hwnd as isize;
+        match cut_y.filter(|&c| c > 0) {
+            Some(c) => {
+                if self.glass.get(&key).copied() != Some(c) {
+                    send_glass(hwnd, c);
+                    self.glass.insert(key, c);
+                }
+            }
+            None => {
+                if self.glass.remove(&key).is_some() {
+                    send_glass(hwnd, 0);
+                }
+            }
+        }
+    }
+
+    /// Immediately restores True Glass on every window (e.g. when toggled off in Settings).
+    pub fn clear_all_glass(&mut self) {
+        for (h, _) in self.glass.drain() {
+            send_glass(h as HWND, 0);
+        }
+    }
+
     /// Immediately uninjects any process whose exe is no longer allowed (when toggled off in settings).
     pub fn reconcile(&mut self, allow: impl Fn(&str) -> bool) {
         let drop_pids: Vec<u32> = self
@@ -89,6 +150,11 @@ impl Manager {
             .map(|(&pid, _)| pid)
             .collect();
         for pid in drop_pids {
+            let restore: Vec<isize> = self.glass.keys().copied().filter(|&h| injector::pid_of(h as HWND) == pid).collect();
+            for h in restore {
+                self.glass.remove(&h);
+                send_glass(h as HWND, 0);
+            }
             if let Some(inj) = self.injected.remove(&pid) {
                 inj.uninject();
             }
@@ -97,13 +163,15 @@ impl Manager {
 
     /// Forgets a process that has exited (its handle is dropped, which closes it).
     pub fn forget_dead(&mut self) {
+        self.glass.retain(|&h, _| unsafe { IsWindow(h as HWND) } != 0);
         self.injected.retain(|_, inj| inj.alive());
     }
 }
 
 impl Drop for Manager {
-    /// Uninject every process on exit, so no app is left with our DLL or subclass.
+    /// Restore clipped glass windows and uninject every process on exit so no app is left altered.
     fn drop(&mut self) {
+        self.clear_all_glass();
         for (_, inj) in self.injected.drain() {
             inj.uninject();
         }
