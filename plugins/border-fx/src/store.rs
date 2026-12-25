@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 const FILE: &str = "border-fx.txt";
 
-fn path() -> Option<PathBuf> {
+pub fn path() -> Option<PathBuf> {
     winrust_common::style::data_file(FILE)
 }
 
@@ -20,6 +20,6 @@ pub fn save(s: &Settings) {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(p, (*s).to_text());
+        let _ = std::fs::write(p, s.to_text());
     }
 }

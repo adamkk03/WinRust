@@ -118,7 +118,7 @@ fn menu(hwnd: HWND) {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(m);
         match cmd as usize {
-            CMD_SETTINGS => crate::setwin::open(),
+            CMD_SETTINGS => crate::settings_ui::open(),
             CMD_EXIT => PostQuitMessage(0),
             _ => {}
         }

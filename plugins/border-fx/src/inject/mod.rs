@@ -47,10 +47,8 @@ impl Manager {
         Manager::default()
     }
 
-    /// Ensures the hook DLL is loaded in `hwnd`'s process and subclassing `hwnd`. Called once per window that passed
-    /// `Config::should_inject`. A failure (elevated/protected/opened-denied) is swallowed: the window keeps the
-    /// WinEvent/overlay path. Returns whether the window is now hooked.
-    pub fn ensure(&mut self, hwnd: HWND) -> bool {
+    /// Ensures the hook DLL is loaded in `hwnd`'s process and hooking its UI thread.
+    pub fn ensure(&mut self, hwnd: HWND, exe_lower: &str) -> bool {
         let pid = injector::pid_of(hwnd);
         if pid == 0 {
             return false;
@@ -58,7 +56,7 @@ impl Manager {
         if let Some(inj) = self.injected.get_mut(&pid) {
             return inj.install_window(hwnd); // process already hooked: hook this window's thread too
         }
-        match injector::inject(pid, hwnd) {
+        match injector::inject(pid, exe_lower.to_string(), hwnd) {
             Some(inj) => {
                 self.injected.insert(pid, inj);
                 true
@@ -70,6 +68,31 @@ impl Manager {
     /// Whether the process of `hwnd` has the hook loaded (so the tracker prefers the injected frames for it).
     pub fn is_hooked(&self, hwnd: HWND) -> bool {
         self.injected.contains_key(&injector::pid_of(hwnd))
+    }
+
+    /// Whether at least one process of `exe_lower` currently has the hook loaded.
+    pub fn is_exe_hooked(&self, exe_lower: &str) -> bool {
+        self.injected.values().any(|i| i.exe() == exe_lower)
+    }
+
+    /// Number of currently hooked processes.
+    pub fn hooked_count(&self) -> usize {
+        self.injected.len()
+    }
+
+    /// Immediately uninjects any process whose exe is no longer allowed (when toggled off in settings).
+    pub fn reconcile(&mut self, allow: impl Fn(&str) -> bool) {
+        let drop_pids: Vec<u32> = self
+            .injected
+            .iter()
+            .filter(|(_, inj)| !allow(inj.exe()))
+            .map(|(&pid, _)| pid)
+            .collect();
+        for pid in drop_pids {
+            if let Some(inj) = self.injected.remove(&pid) {
+                inj.uninject();
+            }
+        }
     }
 
     /// Forgets a process that has exited (its handle is dropped, which closes it).

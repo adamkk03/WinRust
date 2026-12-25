@@ -1,0 +1,81 @@
+//! State transitions, live tracker snapshot, and config-file launch for the settings window.
+
+use super::layout::{Hit, LiveInfo};
+use crate::settings::{RADIUS_RANGE, Settings, TOGGLES, WIDTH_RANGE};
+use crate::store;
+use std::ptr::null;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+pub(super) fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// Captures live tracked apps + hooked state from the tracker so the Injection card stays accurate in real time.
+pub(super) fn snapshot_live(s: &Settings) -> LiveInfo {
+    #[cfg(feature = "inject")]
+    {
+        let mut info = LiveInfo::default();
+        crate::hook::with_tracker(|t| {
+            let (dll_ok, hooked_count, running) = t.inject_snapshot();
+            info.dll_ok = dll_ok;
+            info.hooked_count = hooked_count;
+            let mut apps: Vec<super::layout::AppRow> = running
+                .into_iter()
+                .map(|(exe, hooked, blocked)| {
+                    let allowed = s.inject_allow_exe.iter().any(|a| a == &exe);
+                    super::layout::AppRow { exe, hooked, allowed, blocked }
+                })
+                .collect();
+            for exe in &s.inject_allow_exe {
+                if !apps.iter().any(|a| &a.exe == exe) {
+                    let blocked = crate::inject::protected::is_protected_exe(exe);
+                    apps.push(super::layout::AppRow { exe: exe.clone(), hooked: false, allowed: true, blocked });
+                }
+            }
+            apps.sort_by(|a, b| a.exe.cmp(&b.exe));
+            info.apps = apps;
+        });
+        info
+    }
+    #[cfg(not(feature = "inject"))]
+    {
+        let _ = s;
+        LiveInfo::default()
+    }
+}
+
+pub(super) fn open_config_file(hwnd: HWND, s: &Settings) {
+    store::save(s);
+    if let Some(p) = store::path() {
+        let verb = wide("open");
+        let file = wide(&p.to_string_lossy());
+        unsafe { ShellExecuteW(hwnd, verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+    }
+}
+
+pub(super) fn apply_hit(s: &mut Settings, hit: Hit) {
+    match hit {
+        Hit::Toggle(i) => {
+            let v = !TOGGLES[i].read(s);
+            TOGGLES[i].write(s, v);
+        }
+        Hit::WidthMinus => s.width = s.width.saturating_sub(1).max(WIDTH_RANGE.0),
+        Hit::WidthPlus => s.width = (s.width + 1).min(WIDTH_RANGE.1),
+        Hit::RadiusMinus => s.radius = s.radius.saturating_sub(1).max(RADIUS_RANGE.0),
+        Hit::RadiusPlus => s.radius = (s.radius + 1).min(RADIUS_RANGE.1),
+        Hit::ActiveColor(rgb) => {
+            s.active_color = rgb;
+            s.follow_style = false;
+        }
+        Hit::InactiveColor(rgb) => {
+            s.inactive_color = rgb;
+            s.follow_style = false;
+        }
+        #[cfg(feature = "inject")]
+        Hit::AppToggle(exe) => s.toggle_inject_exe(&exe),
+        Hit::Reset => *s = Settings::default(),
+        Hit::OpenFile => {}
+    }
+}

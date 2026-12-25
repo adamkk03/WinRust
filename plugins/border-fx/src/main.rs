@@ -24,10 +24,9 @@ mod look;
 mod native;
 mod overlay;
 mod paint;
-mod rowgeo;
 mod rule;
 mod settings;
-mod setwin;
+mod settings_ui;
 mod store;
 mod theme;
 mod tracker;
@@ -74,7 +73,7 @@ fn main() {
 
     let _tray = tray::Tray::create();
     if std::env::args().any(|a| a == "--settings") {
-        setwin::open(); // open the settings window at startup (handy for a quick look)
+        settings_ui::open(); // open the settings window at startup (handy for a quick look)
     }
     // Load the look + filters; the TOML file arrives in M4, until then the Win11 preset. `--no-caption` keeps the apps'
     // own title bars (only switched to the WinRust look by Windows itself).
@@ -103,5 +102,5 @@ fn main() {
             DispatchMessageW(&msg);
         }
     }
-    setwin::close();
+    settings_ui::close();
 }

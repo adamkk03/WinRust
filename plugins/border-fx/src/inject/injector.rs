@@ -62,20 +62,29 @@ fn dll() -> Option<&'static Dll> {
     .as_ref()
 }
 
-/// One injected process: the hooks installed on its UI threads, by thread id.
+/// Whether `border_fx_hook.dll` is present next to `border-fx.exe` and exports `call_wnd_proc`.
+pub fn dll_available() -> bool {
+    dll().is_some()
+}
+
+/// One injected process: its exe name (lower-cased) and the hooks installed on its UI threads, by thread id.
 pub struct Injected {
     pid: u32,
+    exe: String,
     hooks: std::collections::HashMap<u32, isize>,
 }
 
 /// Starts hooking `hwnd`'s process (its UI thread). `None` if the hook DLL is missing or the first hook fails.
-pub fn inject(pid: u32, hwnd: HWND) -> Option<Injected> {
+pub fn inject(pid: u32, exe: String, hwnd: HWND) -> Option<Injected> {
     dll()?; // the DLL must be loadable
-    let mut inj = Injected { pid, hooks: std::collections::HashMap::new() };
+    let mut inj = Injected { pid, exe, hooks: std::collections::HashMap::new() };
     if inj.install_window(hwnd) { Some(inj) } else { None }
 }
 
 impl Injected {
+    pub fn exe(&self) -> &str {
+        &self.exe
+    }
     /// Installs a `WH_CALLWNDPROC` hook on the UI thread that owns `hwnd` (once per thread). Returns whether a hook is
     /// in place for that thread.
     pub fn install_window(&mut self, hwnd: HWND) -> bool {

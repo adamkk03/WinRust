@@ -212,9 +212,11 @@ impl Default for Filters {
 pub struct Inject {
     /// Master switch for injection. When false, no process is ever injected (the default, the overlay-only behaviour).
     pub enabled: bool,
-    /// Lower-cased exe names allowed to be injected. Empty + `enabled` = nothing is injected (the user must name apps).
+    /// When true (and `enabled`), inject every allowed non-protected, non-denied app instead of only `allow_exe`.
+    pub inject_all: bool,
+    /// Lower-cased exe names allowed to be injected. Empty + `!inject_all` = nothing is injected.
     pub allow_exe: Vec<String>,
-    /// If set, inject ONLY this one lower-cased exe and ignore `allow_exe` -- the "test on one app" mode.
+    /// If set, inject ONLY this one lower-cased exe and ignore `allow_exe`/`inject_all` -- the single-app test mode.
     pub test_exe: Option<String>,
 }
 
@@ -222,6 +224,8 @@ pub struct Inject {
 pub struct Config {
     /// The master switch: when false, BorderFX puts nothing on any window.
     pub enabled: bool,
+    /// Drive non-injected resizes at monitor refresh via `DwmFlush` while dragging (0% CPU when idle).
+    pub vsync_pacer: bool,
     pub border: Border,
     pub caption: Caption,
     pub filters: Filters,
@@ -234,6 +238,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             enabled: true,
+            vsync_pacer: true,
             border: Border::default(),
             caption: Caption::default(),
             filters: Filters::default(),
@@ -277,7 +282,7 @@ impl Config {
         }
         match &self.inject.test_exe {
             Some(t) => t == exe_lower,
-            None => self.inject.allow_exe.iter().any(|a| a == exe_lower),
+            None => self.inject.inject_all || self.inject.allow_exe.iter().any(|a| a == exe_lower),
         }
     }
 }
@@ -357,5 +362,10 @@ mod tests {
         c.inject.test_exe = Some("dwm.exe".into());
         assert!(!c.should_inject("valorant.exe"), "anti-cheat/game deny-list is never overridden");
         assert!(!c.should_inject("dwm.exe"), "protected process is never injected, even as test_exe");
+        c.inject.test_exe = None;
+        c.inject.inject_all = true;
+        assert!(c.should_inject("notepad.exe"), "inject_all injects ordinary apps");
+        assert!(!c.should_inject("valorant.exe"), "inject_all still honours deny_exe");
+        assert!(!c.should_inject("dwm.exe"), "inject_all still honours protected list");
     }
 }

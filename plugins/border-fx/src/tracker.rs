@@ -69,7 +69,26 @@ impl Tracker {
 
     pub fn reload(&mut self) {
         self.cfg = Config::load();
+        if !self.cfg.vsync_pacer {
+            self.dragging = None;
+            self.vsync.stop();
+        }
+        #[cfg(feature = "inject")]
+        self.inject.reconcile(|exe| self.cfg.should_inject(exe));
         self.update_all();
+    }
+
+    #[cfg(feature = "inject")]
+    pub fn inject_snapshot(&self) -> (bool, usize, Vec<(String, bool, bool)>) {
+        let mut exes: Vec<String> = self.infos.values().map(|i| i.exe.clone()).filter(|e| !e.is_empty()).collect();
+        exes.sort();
+        exes.dedup();
+        let rows = exes.into_iter().map(|exe| {
+            let blocked = crate::inject::protected::is_protected_exe(&exe) || self.cfg.filters.deny_exe.iter().any(|d| d == &exe);
+            let hooked = self.inject.is_exe_hooked(&exe);
+            (exe, hooked, blocked)
+        }).collect();
+        (crate::inject::injector::dll_available(), self.inject.hooked_count(), rows)
     }
 
     /// Full re-evaluation of one window (first sight, focus, style, show, restore, DPI/zoom change).
@@ -90,7 +109,7 @@ impl Tracker {
         }
         #[cfg(feature = "inject")]
         if self.cfg.should_inject(&info.exe) {
-            self.inject.ensure(hwnd);
+            self.inject.ensure(hwnd, &info.exe);
         }
         let drivable = info.drivable;
         let Some(frame) = geometry::visible_frame(hwnd) else {
@@ -120,7 +139,7 @@ impl Tracker {
     }
 
     pub fn drag_start(&mut self, hwnd: HWND) {
-        if !hwnd.is_null() && !winfacts::is_own_process(hwnd) {
+        if self.cfg.vsync_pacer && !hwnd.is_null() && !winfacts::is_own_process(hwnd) {
             self.dragging = Some(hwnd);
             self.vsync.start();
         }
@@ -207,21 +226,16 @@ impl Tracker {
         }
         let want_border = self.cfg.enabled && rule::ring(facts);
 
-        // Query WM_GETTITLEBARINFOEX ONCE per (hwnd, dpi, zoomed); every subsequent move/resize uses pure arithmetic.
         let f = self.facts.entry(key).or_default();
         let (geo, disabled) = match f.geo {
             Some((d, z, g, dis)) if d == dpi && z == facts.maximized => (g.map(|g| g.for_frame(frame)), dis),
-            _ => match chrome::inputs(hwnd, frame, scale) {
-                Some((inp, dis)) => (capgeo::geo(&inp), dis),
-                None => (None, [false; 3]),
-            },
+            _ => chrome::inputs(hwnd, frame, scale).map_or((None, [false; 3]), |(i, dis)| (capgeo::geo(&i), dis)),
         };
         f.geo = Some((dpi, facts.maximized, geo, disabled));
         let icon = *f.icon.get_or_insert_with(|| chrome::icon(hwnd));
         let title = f.title.get_or_insert_with(|| chrome::title(hwnd)).clone();
         let want_caption = geo.is_some() && self.cfg.caption.enabled && !self.win11 && drivable;
-        (f.frame, f.dpi, f.zoomed, f.want_border, f.want_caption, f.active) =
-            (frame, dpi, facts.maximized, want_border, want_caption, want_border || want_caption);
+        (f.frame, f.dpi, f.zoomed, f.want_border, f.want_caption, f.active) = (frame, dpi, facts.maximized, want_border, want_caption, want_border || want_caption);
 
         self.engine.apply(&DecorInput {
             hwnd, frame, scale, dpi, focused, zoomed: facts.maximized, win11: self.win11, border, want_border,
@@ -230,8 +244,7 @@ impl Tracker {
 
         let f = self.facts.get_mut(&key).unwrap();
         if geo.is_some() && self.cfg.caption.dark_native {
-            let (bg, text) = (theme::colorref_of(colors.bg), theme::colorref_of(colors.text));
-            f.native = native::apply(hwnd, self.win11, colors.dark, bg, text, f.native);
+            f.native = native::apply(hwnd, self.win11, colors.dark, theme::colorref_of(colors.bg), theme::colorref_of(colors.text), f.native);
         } else if let Some(c) = f.native.take() {
             native::restore(hwnd, c);
         }
@@ -244,27 +257,21 @@ impl Tracker {
     }
 
     pub fn update_all(&mut self) {
-        let keys: Vec<isize> = self.facts.keys().copied().collect();
-        for k in keys {
-            if let Some(f) = self.facts.get_mut(&k) {
-                f.title = Some(chrome::title(k as HWND));
-            }
+        for k in self.facts.keys().copied().collect::<Vec<_>>() {
+            if let Some(f) = self.facts.get_mut(&k) { f.title = Some(chrome::title(k as HWND)); }
             self.update(k as HWND);
         }
     }
 
     pub fn restack_all(&mut self) {
-        let keys: Vec<isize> = self.facts.keys().copied().collect();
-        for k in keys {
+        for k in self.facts.keys().copied().collect::<Vec<_>>() {
             self.engine.restack(k as HWND);
         }
     }
 
     pub fn hide(&mut self, hwnd: HWND) {
         self.stop_drag_if(hwnd);
-        if let Some(f) = self.facts.get_mut(&(hwnd as isize)) {
-            f.active = false;
-        }
+        if let Some(f) = self.facts.get_mut(&(hwnd as isize)) { f.active = false; }
         self.engine.remove(hwnd);
     }
 
