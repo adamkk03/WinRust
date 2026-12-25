@@ -2,7 +2,7 @@
 //! image name for the exe allow/deny filters, and the window's DPI.
 
 use crate::geometry::is_fullscreen;
-use crate::rule::{WindowFacts, is_shell_class};
+use crate::rule::{WindowFacts, is_ignored_class};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::System::Threading::{
@@ -11,7 +11,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetWindow, GetWindowLongW,
-    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, WS_CHILD,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, WS_CAPTION, WS_CHILD,
 };
 
 /// Reads the window-list facts of `hwnd` straight from Win32.
@@ -19,21 +19,25 @@ pub fn read(hwnd: HWND) -> WindowFacts {
     unsafe {
         let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && !cloaked(hwnd);
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let maximized = IsZoomed(hwnd) != 0;
+        let has_caption = (style & WS_CAPTION) == WS_CAPTION;
+        // A maximized standard window on a hidden-taskbar (topbar) desktop covers rcMonitor — it is NOT a fullscreen
+        // game/video and still needs its title bar & caption buttons replaced.
+        let fullscreen = visible && !(maximized && has_caption) && is_fullscreen(hwnd);
         WindowFacts {
             has_title: GetWindowTextLengthW(hwnd) > 0,
             ex_style: GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
             style,
             owned: !GetWindow(hwnd, GW_OWNER).is_null(),
             visible,
-            maximized: IsZoomed(hwnd) != 0,
-            fullscreen: visible && is_fullscreen(hwnd),
-            shell: is_shell_class(&class(hwnd)),
+            maximized,
+            fullscreen,
+            shell: is_ignored_class(&class(hwnd)),
             top_level: GetAncestor(hwnd, GA_ROOT) == hwnd && (style & WS_CHILD) == 0,
         }
     }
 }
 
-/// Hidden by DWM though "visible": on another virtual desktop, or a Store app that is not running.
 fn cloaked(hwnd: HWND) -> bool {
     let mut v: u32 = 0;
     let hr = unsafe {
@@ -77,11 +81,15 @@ pub fn exe_name(hwnd: HWND) -> String {
     }
 }
 
-/// Whether `hwnd` belongs to our own process (so we never border our own overlays or the tray window).
-pub fn is_own_process(hwnd: HWND) -> bool {
+/// Whether `hwnd` is one of our own overlay/helper windows (never bordered). BorderFX's own Settings window is allowed
+/// so it gets the exact same sleek border and title bar as every other app.
+pub fn is_own_overlay(hwnd: HWND) -> bool {
     unsafe {
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        pid != 0 && pid == GetCurrentProcessId()
+        if pid == 0 || pid != GetCurrentProcessId() {
+            return false;
+        }
     }
+    class(hwnd) != "WinRustBorderFXSettings"
 }

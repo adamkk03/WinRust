@@ -73,12 +73,13 @@ pub struct Border {
     pub strength: f32,
     /// Take `active` / `inactive` from the WinRust style (its accent and line colours) instead of the two values above.
     pub follow_style: bool,
+    /// For custom-chrome apps (Steam, Discord, Chrome, VS Code) whose title bar we don't replace, sample the app's own
+    /// top-bar colour automatically so the border blends with the app instead of clashing with WinRust's colour.
+    pub match_app_color: bool,
 }
 
 impl Default for Border {
     fn default() -> Self {
-        // A subtle 8 px rounded border in the WinRust style's background colour (exactly the title-bar background),
-        // the same whether the window is focused or not.
         Border {
             effect: Effect::Solid,
             radius: 8.0,
@@ -88,6 +89,7 @@ impl Default for Border {
             blur: 14.0,
             strength: 0.8,
             follow_style: true,
+            match_app_color: true,
         }
     }
 }

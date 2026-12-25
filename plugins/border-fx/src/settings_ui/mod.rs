@@ -21,14 +21,14 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IDC_ARROW, LoadCursorW, RegisterClassW, SWP_NOMOVE,
-    SWP_NOSIZE, SW_SHOW, SetForegroundWindow, SetWindowPos, ShowWindow, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
-    WS_VISIBLE,
+    SWP_NOSIZE, SW_SHOW, SetForegroundWindow, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_DESTROY, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const LOGICAL_W: f32 = 430.0;
-const LOGICAL_H: f32 = 620.0;
+const LOGICAL_H: f32 = 680.0;
 
 #[derive(Default)]
 struct WinState {
@@ -107,6 +107,9 @@ pub fn open() {
         OPEN.with(|o| *o.borrow_mut() = Some(hwnd));
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
+        // WINEVENT_SKIPOWNPROCESS ignores our own settings window; feed it straight to the tracker so it gets the
+        // exact same BorderFX border + replaced title bar as every other window.
+        crate::hook::with_tracker(|t| t.update(hwnd));
     }
 }
 
@@ -206,8 +209,23 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             return 0;
         }
+        WM_WINDOWPOSCHANGED => {
+            let res = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            crate::hook::with_tracker(|t| t.on_location(hwnd));
+            return res;
+        }
+        WM_ACTIVATE => {
+            let res = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            if (wparam & 0xFFFF) != 0 {
+                crate::hook::with_tracker(|t| t.focus(hwnd));
+            } else {
+                crate::hook::with_tracker(|t| t.update(hwnd));
+            }
+            return res;
+        }
         WM_DESTROY => {
             OPEN.with(|o| *o.borrow_mut() = None);
+            crate::hook::with_tracker(|t| t.remove(hwnd));
             return 0;
         }
         _ => {}

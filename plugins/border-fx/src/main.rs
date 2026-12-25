@@ -25,6 +25,7 @@ mod native;
 mod overlay;
 mod paint;
 mod rule;
+mod sampler;
 mod settings;
 mod settings_ui;
 mod store;

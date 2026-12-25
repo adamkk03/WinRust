@@ -40,17 +40,18 @@ fn fill_round(dc: &ID2D1DeviceContext, rect: D2D_RECT_F, radius: f32, argb: u32)
 
 fn draw_windows(dc: &ID2D1DeviceContext, dw: &IDWriteFactory, ox: f32, oy: f32, h: f32, s: &State) -> bool {
     let sc = |v: f32| v * s.scale;
-    let inset = sc(4.0).max(2.0);
-    let rad = sc(5.0);
+    let inset_x = sc(4.0).max(2.0);
+    let inset_y = (h * 0.16).max(sc(5.0));
+    let rad = sc(6.0);
 
     for (i, slot) in s.slots().enumerate() {
         let Some((x0, x1)) = slot else { continue };
         if let Some(fill) = buttons_paint::button_fill(s, i) {
             let pill = D2D_RECT_F {
-                left: ox + x0 as f32 + inset,
-                top: oy + inset,
-                right: ox + x1 as f32 - inset,
-                bottom: oy + h - inset,
+                left: ox + x0 as f32 + inset_x,
+                top: oy + inset_y,
+                right: ox + x1 as f32 - inset_x,
+                bottom: oy + h - inset_y,
             };
             if !fill_round(dc, pill, rad, 0xFF00_0000 | fill) {
                 return false;

@@ -49,6 +49,7 @@ pub const RADIUS_RANGE: (u32, u32) = (0, 20);
 pub struct Settings {
     pub enabled: bool,
     pub follow_style: bool,
+    pub match_app_color: bool,
     pub active_color: u32,
     pub inactive_color: u32,
     pub replace_titlebars: bool,
@@ -74,6 +75,7 @@ impl Default for Settings {
         Settings {
             enabled: true,
             follow_style: true,
+            match_app_color: true,
             active_color: 0x5B8DEF,
             inactive_color: 0x2E2E32,
             replace_titlebars: true,
@@ -98,20 +100,22 @@ impl Default for Settings {
 /// Indices into [`TOGGLES`] for grouped rendering in `settings_ui`.
 pub const T_ENABLED: usize = 0;
 pub const T_FOLLOW_STYLE: usize = 1;
-pub const T_REPLACE_TITLEBARS: usize = 2;
-pub const T_DARK_NATIVE: usize = 3;
-pub const T_MAC_COLORED: usize = 4;
-pub const T_MAC_ALWAYS: usize = 5;
-pub const T_SKIP_FULLSCREEN: usize = 6;
-pub const T_VSYNC_PACER: usize = 7;
+pub const T_MATCH_APP_COLOR: usize = 2;
+pub const T_REPLACE_TITLEBARS: usize = 3;
+pub const T_DARK_NATIVE: usize = 4;
+pub const T_MAC_COLORED: usize = 5;
+pub const T_MAC_ALWAYS: usize = 6;
+pub const T_SKIP_FULLSCREEN: usize = 7;
+pub const T_VSYNC_PACER: usize = 8;
 #[cfg(feature = "inject")]
-pub const T_INJECT_ENABLED: usize = 8;
+pub const T_INJECT_ENABLED: usize = 9;
 #[cfg(feature = "inject")]
-pub const T_INJECT_ALL: usize = 9;
+pub const T_INJECT_ALL: usize = 10;
 
 pub const TOGGLES: &[Toggle] = &[
     Toggle { key: "enabled", label: "Show borders", get: |s| s.enabled, set: |s, v| s.enabled = v },
     Toggle { key: "follow_style", label: "Match WinRust style", get: |s| s.follow_style, set: |s, v| s.follow_style = v },
+    Toggle { key: "match_app_color", label: "Match app colour (custom bars)", get: |s| s.match_app_color, set: |s, v| s.match_app_color = v },
     Toggle { key: "replace_titlebars", label: "Replace title bars", get: |s| s.replace_titlebars, set: |s, v| s.replace_titlebars = v },
     Toggle { key: "dark_native", label: "Darken native title bars", get: |s| s.dark_native, set: |s, v| s.dark_native = v },
     Toggle { key: "mac_colored_buttons", label: "macOS button colours", get: |s| s.mac_colored_buttons, set: |s, v| s.mac_colored_buttons = v },
@@ -221,6 +225,7 @@ impl Settings {
         cfg.enabled = self.enabled;
         cfg.vsync_pacer = self.vsync_pacer;
         cfg.border.follow_style = self.follow_style;
+        cfg.border.match_app_color = self.match_app_color;
         cfg.border.active = self.active_color;
         cfg.border.inactive = self.inactive_color;
         cfg.border.width = self.width as f32;

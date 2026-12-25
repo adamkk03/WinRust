@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::engine::{self, DecorEngine, DecorInput};
 use crate::geometry::Rect;
 use crate::vsync::VsyncPacer;
-use crate::{chrome, geometry, native, rule, theme, winfacts};
+use crate::{chrome, geometry, native, rule, sampler, theme, winfacts};
 use std::collections::HashMap;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, HICON, IsWindow, IsZoomed};
@@ -26,6 +26,8 @@ struct Facts {
     geo: Option<(u32, bool, Option<Geo>, [bool; 3])>,
     icon: Option<HICON>,
     title: Option<String>,
+    /// Cached sampled top-bar colour for custom-chrome apps (Steam, Discord, etc.); `None` = not sampled yet.
+    sampled_color: Option<Option<u32>>,
     native: Option<native::Changed>,
     frame: Rect,
     dpi: u32,
@@ -54,14 +56,8 @@ impl Tracker {
         let foreground = unsafe { GetForegroundWindow() } as isize;
         let win11 = winrust_common::win11();
         Tracker {
-            cfg,
-            win11,
-            engine: engine::pick(win11),
-            foreground,
-            facts: HashMap::new(),
-            infos: HashMap::new(),
-            dragging: None,
-            vsync: VsyncPacer::new(),
+            cfg, win11, engine: engine::pick(win11), foreground,
+            facts: HashMap::new(), infos: HashMap::new(), dragging: None, vsync: VsyncPacer::new(),
             #[cfg(feature = "inject")]
             inject: crate::inject::Manager::new(),
         }
@@ -69,6 +65,7 @@ impl Tracker {
 
     pub fn reload(&mut self) {
         self.cfg = Config::load();
+        for f in self.facts.values_mut() { f.sampled_color = None; }
         if !self.cfg.vsync_pacer {
             self.dragging = None;
             self.vsync.stop();
@@ -94,7 +91,7 @@ impl Tracker {
     /// Full re-evaluation of one window (first sight, focus, style, show, restore, DPI/zoom change).
     pub fn update(&mut self, hwnd: HWND) {
         let key = hwnd as isize;
-        if hwnd.is_null() || winfacts::is_own_process(hwnd) {
+        if hwnd.is_null() || winfacts::is_own_overlay(hwnd) {
             return;
         }
         let facts = winfacts::read(hwnd);
@@ -119,27 +116,21 @@ impl Tracker {
         self.apply_frame(hwnd, key, frame, &facts, drivable);
     }
 
-    /// Fast path for `EVENT_OBJECT_LOCATIONCHANGE`: skips all cross-process queries and allocations while dragging.
     pub fn on_location(&mut self, hwnd: HWND) {
-        if hwnd.is_null() || winfacts::is_own_process(hwnd) {
-            return;
-        }
+        if hwnd.is_null() || winfacts::is_own_overlay(hwnd) { return; }
         match geometry::visible_frame(hwnd) {
             Some(frame) => self.fast_track(hwnd, frame),
             None => self.hide(hwnd),
         }
     }
 
-    /// Title text changed: refresh only the cached title and re-apply.
     pub fn on_name_change(&mut self, hwnd: HWND) {
-        if let Some(f) = self.facts.get_mut(&(hwnd as isize)) {
-            f.title = Some(chrome::title(hwnd));
-        }
+        if let Some(f) = self.facts.get_mut(&(hwnd as isize)) { f.title = Some(chrome::title(hwnd)); }
         self.update(hwnd);
     }
 
     pub fn drag_start(&mut self, hwnd: HWND) {
-        if self.cfg.vsync_pacer && !hwnd.is_null() && !winfacts::is_own_process(hwnd) {
+        if self.cfg.vsync_pacer && !hwnd.is_null() && !winfacts::is_own_overlay(hwnd) {
             self.dragging = Some(hwnd);
             self.vsync.start();
         }
@@ -150,21 +141,15 @@ impl Tracker {
         self.update(hwnd);
     }
 
-    /// One DWM-vblank tick while `self.dragging` is active.
     pub fn tick_drag(&mut self) {
         self.vsync.ack();
-        let Some(hwnd) = self.dragging else {
-            self.vsync.stop();
-            return;
-        };
+        let Some(hwnd) = self.dragging else { self.vsync.stop(); return; };
         if unsafe { IsWindow(hwnd) } == 0 {
             self.dragging = None;
             self.vsync.stop();
             return;
         }
-        if let Some(frame) = geometry::visible_frame(hwnd) {
-            self.fast_track(hwnd, frame);
-        }
+        if let Some(frame) = geometry::visible_frame(hwnd) { self.fast_track(hwnd, frame); }
     }
 
     /// The injected fast path: the hook DLL delivered `frame` synchronously inside the app's resize loop.
@@ -196,7 +181,7 @@ impl Tracker {
         }
         let zoomed = unsafe { IsZoomed(hwnd) } != 0;
         let dpi = winfacts::dpi(hwnd);
-        if zoomed != f.zoomed || dpi != f.dpi || (self.cfg.filters.skip_fullscreen && geometry::is_fullscreen_rect(hwnd, frame)) {
+        if zoomed != f.zoomed || dpi != f.dpi || (self.cfg.filters.skip_fullscreen && !zoomed && geometry::is_fullscreen_rect(hwnd, frame)) {
             self.update(hwnd);
             return;
         }
@@ -229,12 +214,22 @@ impl Tracker {
         let f = self.facts.entry(key).or_default();
         let (geo, disabled) = match f.geo {
             Some((d, z, g, dis)) if d == dpi && z == facts.maximized => (g.map(|g| g.for_frame(frame)), dis),
-            _ => chrome::inputs(hwnd, frame, scale).map_or((None, [false; 3]), |(i, dis)| (capgeo::geo(&i), dis)),
+            _ => chrome::inputs(hwnd, frame, scale, facts.maximized).map_or((None, [false; 3]), |(i, dis)| (capgeo::geo(&i), dis)),
         };
         f.geo = Some((dpi, facts.maximized, geo, disabled));
         let icon = *f.icon.get_or_insert_with(|| chrome::icon(hwnd));
         let title = f.title.get_or_insert_with(|| chrome::title(hwnd)).clone();
         let want_caption = geo.is_some() && self.cfg.caption.enabled && !self.win11 && drivable;
+        // For custom-chrome apps (!want_caption, e.g. Steam, Discord, Chrome, VS Code), sample the app's own top-bar
+        // colour once while unobstructed in the foreground so the border matches the app automatically.
+        if !want_caption && border.match_app_color && border.follow_style {
+            let sampled = match f.sampled_color {
+                Some(c) => c,
+                None if focused => *f.sampled_color.insert(sampler::sample_top_color(frame, scale)),
+                None => None,
+            };
+            if let Some(rgb) = sampled { (border.active, border.inactive) = (rgb, rgb); }
+        }
         (f.frame, f.dpi, f.zoomed, f.want_border, f.want_caption, f.active) = (frame, dpi, facts.maximized, want_border, want_caption, want_border || want_caption);
 
         self.engine.apply(&DecorInput {

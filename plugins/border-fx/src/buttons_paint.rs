@@ -79,14 +79,15 @@ pub fn paint(dc: HDC, px: &mut [u32], w: i32, h: i32, s: &State) -> bool {
 fn paint_windows(dc: HDC, w: i32, h: i32, s: &State) -> bool {
     let c = s.colors;
     let sc = |v: f32| v * s.scale;
-    let inset = sc(4.0).max(2.0);
+    let inset_x = sc(4.0).max(2.0);
+    let inset_y = (h as f32 * 0.16).max(sc(5.0));
     let drawn = paint::draw(dc as _, w, h, |cv| {
         cv.clear(0xFF00_0000 | c.bg);
         for (i, slot) in s.slots().enumerate() {
             let Some((x0, x1)) = slot else { continue };
             if let Some(f) = button_fill(s, i) {
-                let pill = Box2 { l: x0 as f32 + inset, t: inset, r: x1 as f32 - inset, b: h as f32 - inset };
-                cv.fill_round(pill, sc(5.0), 0xFF00_0000 | f)?;
+                let pill = Box2 { l: x0 as f32 + inset_x, t: inset_y, r: x1 as f32 - inset_x, b: h as f32 - inset_y };
+                cv.fill_round(pill, sc(6.0), 0xFF00_0000 | f)?;
             }
         }
         Some(())

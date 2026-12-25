@@ -20,7 +20,7 @@ fn rect(r: RECT) -> Rect {
 
 /// Everything `capgeo::geo` needs plus each button's disabled flag (`[min, max, close]`), read in ONE
 /// `WM_GETTITLEBARINFOEX` call so resizes never have to re-query the app. `None` if the app does not answer.
-pub fn inputs(hwnd: HWND, frame: Rect, scale: f32) -> Option<(Inputs, [bool; 3])> {
+pub fn inputs(hwnd: HWND, frame: Rect, scale: f32, maximized: bool) -> Option<(Inputs, [bool; 3])> {
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let mut origin = POINT { x: 0, y: 0 };
@@ -42,7 +42,7 @@ pub fn inputs(hwnd: HWND, frame: Rect, scale: f32) -> Option<(Inputs, [bool; 3])
         // rgstate/rgrect: 0 title bar, 1 reserved, 2 minimize, 3 maximize, 4 help, 5 close; an invisible button is absent
         let button = |i: usize| if tb.rgstate[i] & STATE_INVISIBLE != 0 { Rect::default() } else { rect(tb.rgrect[i]) };
         let disabled = [2, 3, 5].map(|i| tb.rgstate[i] & STATE_UNAVAILABLE != 0);
-        Some((Inputs { style, frame, client_top: origin.y, menu_top, buttons: [button(2), button(3), button(5)], scale }, disabled))
+        Some((Inputs { style, frame, client_top: origin.y, menu_top, buttons: [button(2), button(3), button(5)], scale, maximized }, disabled))
     }
 }
 

@@ -6,7 +6,7 @@
 
 use crate::settings::{
     ACTIVE_SWATCHES, INACTIVE_SWATCHES, Settings, T_DARK_NATIVE, T_ENABLED, T_FOLLOW_STYLE, T_MAC_ALWAYS,
-    T_MAC_COLORED, T_REPLACE_TITLEBARS, T_SKIP_FULLSCREEN, T_VSYNC_PACER,
+    T_MAC_COLORED, T_MATCH_APP_COLOR, T_REPLACE_TITLEBARS, T_SKIP_FULLSCREEN, T_VSYNC_PACER,
 };
 #[cfg(feature = "inject")]
 use crate::settings::{T_INJECT_ALL, T_INJECT_ENABLED};
@@ -150,7 +150,7 @@ pub fn build(w: i32, scale: f32, s: &Settings, live: &LiveInfo) -> Layout {
     // Card 1: Appearance
     let (c1_hdr, c1_top) = (y, y + sec_h);
     y = c1_top;
-    for idx in [T_ENABLED, T_FOLLOW_STYLE] {
+    for idx in [T_ENABLED, T_FOLLOW_STYLE, T_MATCH_APP_COLOR] {
         items.push(Item { rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h }, kind: ItemKind::Toggle { idx, switch: mk_switch(y) }, dim: !s.enabled && idx != T_ENABLED });
         y += row_h;
     }
