@@ -64,20 +64,7 @@ impl Buttons {
     }
 
     pub fn place(&mut self, owner: HWND, geo: Geo, focused: bool, colors: Colors, scale: f32, cap: crate::config::Caption) {
-        let key = self.layer.hwnd as isize;
-        let zoomed = unsafe { IsZoomed(owner) } != 0;
-        let disabled = crate::chrome::disabled(owner);
-        let (style, mac_color, mac_colored, mac_always) = (cap.button_style, cap.mac_color, cap.mac_colored_buttons, cap.mac_always_colored);
-        let (s, changed) = STATES.with_borrow_mut(|m| {
-            let old = m.get(&key).copied();
-            let mut s = old.unwrap_or(State { owner, geo, focused, colors, scale, zoomed, disabled, style, mac_color, mac_colored, mac_always, hot: None, pressed: false, tracking: false });
-            let looks_same = old.is_some_and(|o| {
-                o.geo.buttons.width() == geo.buttons.width() && o.geo.buttons.height() == geo.buttons.height() && o.focused == focused && o.colors == colors && o.zoomed == zoomed && o.disabled == disabled && o.style == style && o.mac_color == mac_color && o.mac_colored == mac_colored && o.mac_always == mac_always
-            });
-            (s.owner, s.geo, s.focused, s.colors, s.scale, s.zoomed, s.disabled, s.style, s.mac_color, s.mac_colored, s.mac_always) = (owner, geo, focused, colors, scale, zoomed, disabled, style, mac_color, mac_colored, mac_always);
-            m.insert(key, s);
-            (s, !looks_same)
-        });
+        let (s, changed) = sync_state(self.layer.hwnd, owner, geo, focused, colors, scale, cap);
         if changed {
             push(&mut self.layer, &s);
         } else {
@@ -93,8 +80,66 @@ impl Buttons {
 
 impl Drop for Buttons {
     fn drop(&mut self) {
-        STATES.with_borrow_mut(|m| m.remove(&(self.layer.hwnd as isize)));
+        remove_state(self.layer.hwnd);
     }
+}
+
+/// Syncs the thread-local button state for `hwnd` from the latest tracker update, returning `(state, needs_repaint)`.
+/// Shared by the layered fallback (`Buttons`) and the DirectComposition host (`engine::dcomp::buttons`).
+pub(crate) fn sync_state(
+    hwnd: HWND,
+    owner: HWND,
+    geo: Geo,
+    focused: bool,
+    colors: Colors,
+    scale: f32,
+    cap: crate::config::Caption,
+) -> (State, bool) {
+    let key = hwnd as isize;
+    let zoomed = unsafe { IsZoomed(owner) } != 0;
+    let disabled = crate::chrome::disabled(owner);
+    let (style, mac_color, mac_colored, mac_always) =
+        (cap.button_style, cap.mac_color, cap.mac_colored_buttons, cap.mac_always_colored);
+    STATES.with_borrow_mut(|m| {
+        let old = m.get(&key).copied();
+        let mut s = old.unwrap_or(State {
+            owner,
+            geo,
+            focused,
+            colors,
+            scale,
+            zoomed,
+            disabled,
+            style,
+            mac_color,
+            mac_colored,
+            mac_always,
+            hot: None,
+            pressed: false,
+            tracking: false,
+        });
+        let looks_same = old.is_some_and(|o| {
+            o.geo.buttons.width() == geo.buttons.width()
+                && o.geo.buttons.height() == geo.buttons.height()
+                && o.focused == focused
+                && o.colors == colors
+                && o.zoomed == zoomed
+                && o.disabled == disabled
+                && o.style == style
+                && o.mac_color == mac_color
+                && o.mac_colored == mac_colored
+                && o.mac_always == mac_always
+        });
+        (s.owner, s.geo, s.focused, s.colors, s.scale, s.zoomed, s.disabled, s.style, s.mac_color, s.mac_colored, s.mac_always) =
+            (owner, geo, focused, colors, scale, zoomed, disabled, style, mac_color, mac_colored, mac_always);
+        m.insert(key, s);
+        (s, !looks_same)
+    })
+}
+
+/// Removes a button window's hover/press state on drop.
+pub(crate) fn remove_state(hwnd: HWND) {
+    STATES.with_borrow_mut(|m| m.remove(&(hwnd as isize)));
 }
 
 fn push(layer: &mut Layer, s: &State) {
@@ -106,7 +151,6 @@ fn push(layer: &mut Layer, s: &State) {
 fn repaint(hwnd: HWND, s: &State) {
     layer::push_to(hwnd, s.geo.buttons, |dc, px, w, h| crate::buttons_paint::paint(dc, px, w, h, s));
 }
-
 
 impl State {
     pub(crate) fn slots(&self) -> impl Iterator<Item = Option<(i32, i32)>> + '_ {
@@ -126,6 +170,18 @@ fn command(s: &State, i: usize) {
 }
 
 extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
+    handle_msg(hwnd, msg, wparam, lparam, |s| repaint(hwnd, s))
+}
+
+/// Shared hover/press/click window procedure for both the layered and DirectComposition button windows; `on_repaint`
+/// pushes the updated visuals through whichever backend owns `hwnd`.
+pub(crate) fn handle_msg(
+    hwnd: HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    mut on_repaint: impl FnMut(&State),
+) -> isize {
     let x = (lparam & 0xFFFF) as i16 as i32;
     let y = (lparam >> 16 & 0xFFFF) as i16 as i32;
     let key = hwnd as isize;
@@ -147,7 +203,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> 
                 changed
             });
             if let Some(s) = s {
-                repaint(hwnd, &s);
+                on_repaint(&s);
             }
             return 0;
         }
@@ -160,7 +216,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> 
                 }
                 changed
             }) {
-                repaint(hwnd, &s);
+                on_repaint(&s);
             }
             return 0;
         }
@@ -171,7 +227,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> 
                 s.pressed = s.hot.is_some();
                 true
             }) {
-                repaint(hwnd, &s);
+                on_repaint(&s);
             }
             return 0;
         }
@@ -187,7 +243,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> 
                 s.hot = here;
                 true
             }) {
-                repaint(hwnd, &s);
+                on_repaint(&s);
                 if let Some(i) = act {
                     command(&s, i);
                 }

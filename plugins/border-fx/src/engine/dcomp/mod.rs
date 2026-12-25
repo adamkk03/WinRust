@@ -1,11 +1,13 @@
-//! The DirectComposition decor engine (Windows 10 target): the border ring and the click-through title bar are GPU
-//! visuals under one per-window host that the DWM composites atomically in a single `Commit()`. Caption buttons still
-//! use the layered window until M3.3b converts their window to a DComp host too.
+//! The DirectComposition decor engine (Windows 10 target): the border ring, the click-through title bar and the
+//! interactive caption buttons are all GPU-composited by the DWM in a single `Commit()`, with no `UpdateLayeredWindow`
+//! or per-resize CPU repaints.
 //!
 //! The shared devices are created once. If that fails (no GPU, remote desktop, a policy block) the whole engine fails
 //! to build and the picker uses the layered engine instead (M3.7 fallback). A transient per-window GPU failure keeps
 //! the host and retries on the next event rather than dropping it mid-drag.
 
+mod buttons;
+mod buttons_paint;
 mod device;
 mod ring;
 mod text;
@@ -13,8 +15,8 @@ mod title;
 mod window;
 
 use super::{DecorEngine, DecorInput};
-use crate::buttons::Buttons;
 use crate::look;
+use buttons::DCompButtons;
 use device::Devices;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -26,8 +28,8 @@ pub struct DCompEngine {
     dev: Devices,
     /// The click-through DComp host per window (border ring + title bar visuals).
     hosts: HashMap<isize, Host>,
-    /// Caption buttons stay on their own interactive window (converted to a DComp host in M3.3b).
-    buttons: HashMap<isize, Buttons>,
+    /// Interactive DComp host for the caption buttons (receives mouse hover/press, GPU-painted).
+    buttons: HashMap<isize, DCompButtons>,
 }
 
 impl DCompEngine {
@@ -65,11 +67,11 @@ impl DecorEngine for DCompEngine {
             self.hosts.remove(&key);
         }
 
-        // Interactive caption buttons (layered until M3.3b).
+        // Interactive caption buttons on their own DComp host (reuses crate::buttons hover/press/command logic).
         match cap_geo {
             Some(g) => {
                 if let Entry::Vacant(e) = self.buttons.entry(key) {
-                    if let Some(b) = Buttons::new(input.hwnd) {
+                    if let Some(b) = DCompButtons::new(&self.dev) {
                         e.insert(b);
                     }
                 }

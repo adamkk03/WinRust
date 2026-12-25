@@ -8,15 +8,59 @@ use crate::theme;
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_SINGLELINE, DT_VCENTER, HDC};
 
-const GLYPH_FACE: &str = "Segoe MDL2 Assets";
+pub(crate) const GLYPH_FACE: &str = "Segoe MDL2 Assets";
 // macOS traffic-light colours used for the "mac colours on the normal buttons" option (minimize, maximize, close).
 const MAC_MIN_FILL: u32 = 0xFEBC2E;
 const MAC_MAX_FILL: u32 = 0x28C840;
 const MAC_CLOSE_FILL: u32 = 0xFF5F57;
-const MINIMIZE: &str = "\u{E921}";
-const MAXIMIZE: &str = "\u{E922}";
-const RESTORE: &str = "\u{E923}";
-const CLOSE: &str = "\u{E8BB}";
+pub(crate) const MINIMIZE: &str = "\u{E921}";
+pub(crate) const MAXIMIZE: &str = "\u{E922}";
+pub(crate) const RESTORE: &str = "\u{E923}";
+pub(crate) const CLOSE: &str = "\u{E8BB}";
+
+/// Hover/press pill fill for Windows-style button `i` (0 min, 1 max, 2 close), or `None` for no fill.
+pub(crate) fn button_fill(s: &State, i: usize) -> Option<u32> {
+    let c = s.colors;
+    let hot = s.hot == Some(i) && !s.disabled[i];
+    // mac_colored: keep the Windows shape + glyph, but the fill is the traffic-light colour per button.
+    // mac_always: coloured at rest too, a shade darker on hover/press; else coloured only on hover.
+    if s.mac_colored && !s.disabled[i] {
+        let base = [MAC_MIN_FILL, MAC_MAX_FILL, MAC_CLOSE_FILL][i];
+        match (s.mac_always, hot, s.pressed) {
+            (_, true, true) => Some(theme::mix(base, 0x000000, 0.28)),
+            (_, true, false) => Some(theme::mix(base, 0x000000, 0.14)),
+            (true, false, _) => Some(base),
+            (false, false, _) => None,
+        }
+    } else if s.mac_colored {
+        None // a disabled button in mac mode: no fill
+    } else {
+        match (i, hot, s.pressed) {
+            (2, true, true) => Some(theme::CLOSE_PRESSED),
+            (2, true, false) => Some(theme::CLOSE_HOT),
+            (_, true, true) => Some(c.pressed),
+            (_, true, false) => Some(c.hover),
+            _ => None,
+        }
+    }
+}
+
+/// Glyph RGB colour for Windows-style button `i` (0 min, 1 max, 2 close).
+pub(crate) fn glyph_color(s: &State, i: usize) -> u32 {
+    let c = s.colors;
+    let hot = s.hot == Some(i) && !s.disabled[i];
+    // a coloured fill is behind the glyph when: mac always-on, mac on hover, or the Windows red-close hover.
+    let on_fill = !s.disabled[i] && ((s.mac_colored && (s.mac_always || hot)) || (!s.mac_colored && i == 2 && hot));
+    if s.disabled[i] {
+        theme::mix(c.bg, c.dim, 0.5)
+    } else if on_fill {
+        0xFFFFFF // white glyph on a coloured fill
+    } else if s.focused {
+        c.text
+    } else {
+        c.dim
+    }
+}
 
 /// Paints the whole button layer; false if Direct2D failed.
 pub fn paint(dc: HDC, px: &mut [u32], w: i32, h: i32, s: &State) -> bool {
@@ -40,29 +84,7 @@ fn paint_windows(dc: HDC, w: i32, h: i32, s: &State) -> bool {
         cv.clear(0xFF00_0000 | c.bg);
         for (i, slot) in s.slots().enumerate() {
             let Some((x0, x1)) = slot else { continue };
-            let hot = s.hot == Some(i) && !s.disabled[i];
-            // mac_colored: keep the Windows shape + glyph, but the fill is the traffic-light colour per button.
-            // mac_always: coloured at rest too, a shade darker on hover/press; else coloured only on hover.
-            let fill = if s.mac_colored && !s.disabled[i] {
-                let base = [MAC_MIN_FILL, MAC_MAX_FILL, MAC_CLOSE_FILL][i];
-                match (s.mac_always, hot, s.pressed) {
-                    (_, true, true) => Some(theme::mix(base, 0x000000, 0.28)),
-                    (_, true, false) => Some(theme::mix(base, 0x000000, 0.14)),
-                    (true, false, _) => Some(base),
-                    (false, false, _) => None,
-                }
-            } else if s.mac_colored {
-                None // a disabled button in mac mode: no fill
-            } else {
-                match (i, hot, s.pressed) {
-                    (2, true, true) => Some(theme::CLOSE_PRESSED),
-                    (2, true, false) => Some(theme::CLOSE_HOT),
-                    (_, true, true) => Some(c.pressed),
-                    (_, true, false) => Some(c.hover),
-                    _ => None,
-                }
-            };
-            if let Some(f) = fill {
+            if let Some(f) = button_fill(s, i) {
                 let pill = Box2 { l: x0 as f32 + inset, t: inset, r: x1 as f32 - inset, b: h as f32 - inset };
                 cv.fill_round(pill, sc(5.0), 0xFF00_0000 | f)?;
             }
@@ -75,18 +97,7 @@ fn paint_windows(dc: HDC, w: i32, h: i32, s: &State) -> bool {
     for (i, slot) in s.slots().enumerate() {
         let Some((x0, x1)) = slot else { continue };
         let glyph = [MINIMIZE, if s.zoomed { RESTORE } else { MAXIMIZE }, CLOSE][i];
-        let hot = s.hot == Some(i) && !s.disabled[i];
-        // a coloured fill is behind the glyph when: mac always-on, mac on hover, or the Windows red-close hover.
-        let on_fill = !s.disabled[i] && ((s.mac_colored && (s.mac_always || hot)) || (!s.mac_colored && i == 2 && hot));
-        let color = if s.disabled[i] {
-            theme::mix(c.bg, c.dim, 0.5)
-        } else if on_fill {
-            0xFFFFFF // white glyph on a coloured fill
-        } else if s.focused {
-            c.text
-        } else {
-            c.dim
-        };
+        let color = glyph_color(s, i);
         let r = RECT { left: x0, top: 0, right: x1, bottom: h };
         text(dc, glyph, r, GLYPH_FACE, sc(10.0).round() as i32, color, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
@@ -94,9 +105,9 @@ fn paint_windows(dc: HDC, w: i32, h: i32, s: &State) -> bool {
 }
 
 /// macOS traffic-light colours (close, minimize, maximize), and their neutral grey.
-const MAC_DOTS: [u32; 3] = [0xFF5F57, 0xFEBC2E, 0x28C840];
-const MAC_GREY: u32 = 0x5A5A5E;
-const MAC_GLYPH: u32 = 0x4D0000; // the dark symbol shown inside a dot on hover
+pub(crate) const MAC_DOTS: [u32; 3] = [0xFF5F57, 0xFEBC2E, 0x28C840];
+pub(crate) const MAC_GREY: u32 = 0x5A5A5E;
+pub(crate) const MAC_GLYPH: u32 = 0x4D0000; // the dark symbol shown inside a dot on hover
 
 /// macOS style: three coloured dots. On hover the whole group shows its symbols; a disabled dot is greyed.
 fn paint_mac(cv: &paint::Canvas, _w: i32, h: i32, s: &State) -> Option<()> {
