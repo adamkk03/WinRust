@@ -32,6 +32,7 @@ mod store;
 mod theme;
 mod tracker;
 mod tray;
+mod vsync;
 mod winfacts;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM};

@@ -1,45 +1,47 @@
-//! The shared GPU devices BorderFX's DirectComposition engine draws with, created once and held on the UI thread.
+//! The shared GPU devices and tiny surface caches BorderFX's DirectComposition engine draws with, created once and
+//! held on the UI thread.
 //!
-//! One D3D11 device (BGRA so Direct2D can draw on it), the DirectComposition desktop device built over it (the
-//! compositor the DWM shares), a Direct2D device whose contexts render into DComp surfaces, a DirectWrite factory for
-//! title/button text, and a WIC factory to convert window HICONs into Direct2D bitmaps (DComp surfaces are not
-//! GDI-compatible, so `GetDC` returns `D2DERR_TARGET_NOT_GDI_COMPATIBLE`). If the core GPU stack fails (no GPU,
-//! remote desktop, a policy block) the whole thing fails and the engine falls back to the layered path.
+//! Sharing 4x4 solid tiles and 9-slice ring corner surfaces across EVERY decorated window cuts border VRAM from
+//! ~9 MB per window to ~4 KB for the entire desktop, and makes every resize a pure GPU transform + `Commit()`.
 
-use windows::Win32::Graphics::Direct2D::{D2D1CreateFactory, D2D1_FACTORY_TYPE_SINGLE_THREADED, ID2D1Device, ID2D1Factory1};
+use super::ring::{self, RingAssets, RingKey};
+use super::text;
+use crate::look::Look;
+use std::collections::HashMap;
+use windows::Win32::Graphics::Direct2D::{D2D1CreateFactory, D2D1_FACTORY_TYPE_SINGLE_THREADED, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, ID3D11Device,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice3, IDCompositionDesktopDevice, IDCompositionDevice,
+    DCompositionCreateDevice3, IDCompositionDesktopDevice, IDCompositionDevice, IDCompositionSurface,
 };
 use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::core::Interface;
+use windows_sys::Win32::Foundation::{POINT, RECT};
 
-/// The devices shared by every decorated window. `dcomp` owns the visual tree and commits it; `dw` and `wic` paint
-/// text and window icons directly into DComp surfaces' Direct2D device contexts.
+/// Size of the shared solid-colour tile scaled on the GPU for straight edges and title-bar fills.
+pub const SOLID_TEX: i32 = 4;
+
+const MAX_CACHE: usize = 16;
+
+/// The devices and tiny shared surface caches used by every decorated window.
 pub struct Devices {
-    /// Kept alive so the DXGI/DComp devices stay valid; not otherwise used after setup.
     _d3d: ID3D11Device,
-    /// DirectComposition was created from this D2D device, so it must outlive `dcomp`; the drawing context comes from
-    /// `IDCompositionSurface::BeginDraw`, so nothing reads it again.
     _d2d: ID2D1Device,
     pub dcomp: IDCompositionDesktopDevice,
     pub dw: IDWriteFactory,
-    /// Optional so a WIC failure merely omits window icons rather than disabling DirectComposition.
     pub wic: Option<IWICImagingFactory>,
+    solids: HashMap<u32, IDCompositionSurface>,
+    rings: HashMap<RingKey, RingAssets>,
 }
 
 impl Devices {
-    /// Builds the device stack, trying the GPU first and falling back to the WARP software renderer. `None` if even
-    /// WARP cannot be created or DirectComposition is unavailable.
-    ///
-    /// DirectComposition is created over the **Direct2D** device (not the DXGI device): that is what lets
-    /// `IDCompositionSurface::BeginDraw` hand back an `ID2D1DeviceContext` so surfaces are drawn straight with D2D.
+    /// Builds the device stack, trying the GPU first and falling back to the WARP software renderer.
     pub fn create() -> Option<Devices> {
         let d3d = make_d3d(D3D_DRIVER_TYPE_HARDWARE).or_else(|| make_d3d(D3D_DRIVER_TYPE_WARP))?;
         let dxgi: IDXGIDevice = d3d.cast().ok()?;
@@ -47,22 +49,64 @@ impl Devices {
         let factory: ID2D1Factory1 = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.ok()?;
         let d2d: ID2D1Device = unsafe { factory.CreateDevice(&dxgi) }.ok()?;
 
-        // IDCompositionDevice from the D2D device, then the desktop device (CreateTargetForHwnd + SetRoot live there).
         let base: IDCompositionDevice = unsafe { DCompositionCreateDevice3(&d2d) }.ok()?;
         let dcomp: IDCompositionDesktopDevice = base.cast().ok()?;
         let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.ok()?;
 
-        // COM may already be initialized on the UI thread (S_FALSE or RPC_E_CHANGED_MODE); either way WIC works.
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let wic = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
 
-        Some(Devices { _d3d: d3d, _d2d: d2d, dcomp, dw, wic })
+        Some(Devices { _d3d: d3d, _d2d: d2d, dcomp, dw, wic, solids: HashMap::new(), rings: HashMap::new() })
     }
 
-    /// Flushes the pending visual-tree changes to the compositor (one call per batch of updates).
+    /// Returns a cached 4x4 solid-colour surface (64 bytes VRAM, shared across all windows).
+    pub fn solid(&mut self, argb: u32) -> Option<IDCompositionSurface> {
+        if let Some(s) = self.solids.get(&argb) {
+            return Some(s.clone());
+        }
+        if self.solids.len() >= MAX_CACHE {
+            self.solids.clear();
+        }
+        let surf = make_solid(&self.dcomp, argb)?;
+        self.solids.insert(argb, surf.clone());
+        Some(surf)
+    }
+
+    /// Returns cached 9-slice corner + edge surfaces for `look` (~4 KB VRAM, shared across all windows).
+    pub fn ring_assets(&mut self, look: Look) -> Option<RingAssets> {
+        let key = RingKey::from(&look);
+        if let Some(a) = self.rings.get(&key) {
+            return Some(a.clone());
+        }
+        if self.rings.len() >= MAX_CACHE {
+            self.rings.clear();
+        }
+        let solid = self.solid(look.argb)?;
+        let assets = ring::build_assets(&self.dcomp, solid, &look)?;
+        self.rings.insert(key, assets.clone());
+        Some(assets)
+    }
+
+    /// Flushes all pending visual-tree changes to DWM in a single atomic commit.
     pub fn commit(&self) -> bool {
         unsafe { self.dcomp.Commit() }.is_ok()
     }
+}
+
+fn make_solid(dcomp: &IDCompositionDesktopDevice, argb: u32) -> Option<IDCompositionSurface> {
+    let make = || -> windows::core::Result<IDCompositionSurface> {
+        let surf = unsafe {
+            dcomp.CreateSurface(SOLID_TEX as u32, SOLID_TEX as u32, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)
+        }?;
+        let update = RECT { left: 0, top: 0, right: SOLID_TEX, bottom: SOLID_TEX };
+        let mut off = POINT { x: 0, y: 0 };
+        let dc: ID2D1DeviceContext =
+            unsafe { surf.BeginDraw(Some(&update as *const _ as *const _), &mut off as *mut _ as *mut _) }?;
+        unsafe { dc.Clear(Some(&text::color(argb))) };
+        unsafe { surf.EndDraw() }?;
+        Ok(surf)
+    };
+    make().ok()
 }
 
 fn make_d3d(kind: D3D_DRIVER_TYPE) -> Option<ID3D11Device> {

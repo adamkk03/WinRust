@@ -37,6 +37,8 @@ pub struct DecorInput<'a> {
     pub dpi: u32,
     /// Whether this is the foreground window (picks the focused colours).
     pub focused: bool,
+    /// Whether the window is currently maximized (switches maximize/restore glyph).
+    pub zoomed: bool,
     /// Running on Windows 11 (build >= 22000).
     pub win11: bool,
     /// The border look (colours already resolved from the style when `follow_style`).
@@ -47,6 +49,8 @@ pub struct DecorInput<'a> {
     pub caption: Caption,
     /// The standard title bar's geometry, when the window has one BorderFX should own (`None` = leave it alone).
     pub geo: Option<Geo>,
+    /// Which of minimize, maximize, close are greyed out (cached once per DPI — never re-queried on resize).
+    pub disabled: [bool; 3],
     /// Whether this window's caption may be driven (not an admin/UIPI-blocked window, not Win 11).
     pub want_caption: bool,
     /// The window's title text.
@@ -62,6 +66,11 @@ pub struct DecorInput<'a> {
 pub trait DecorEngine {
     /// Puts (or updates) the decor on `input.hwnd`: the border ring and, where asked, the title bar and buttons.
     fn apply(&mut self, input: &DecorInput);
+    /// Geometry-only fast path for move/resize: updates positions/transforms and commits without re-querying or
+    /// repainting unchanged surfaces. Returns `false` if this window needs a full `apply()`.
+    fn fast_move(&mut self, _hwnd: HWND, _frame: Rect, _geo: Option<Geo>) -> bool {
+        false
+    }
     /// Takes the decor off a window that no longer qualifies (hidden, minimized, cloaked, filtered). The window may
     /// come back on a later `apply`, so keep whatever is cheap to keep.
     fn remove(&mut self, hwnd: HWND);

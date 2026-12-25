@@ -1,48 +1,50 @@
-//! Owns what BorderFX puts on each window (its decor: border ring, title bar, Windows' own title bar switched to the
-//! WinRust look) and keeps it on the window as it moves, resizes, gains or loses focus, and changes its title.
+//! Owns what BorderFX puts on each window and keeps it in sync as windows move, resize, focus, or change title.
 //!
-//! The tracker reads the Win32 facts (the window rule, the DPI and frame, the title-bar geometry, the icon) and the
-//! config, then hands a plain [`DecorInput`] to a [`DecorEngine`] that does the actual rendering and stacking. It still
-//! owns the DWM native-title-bar tweak (`native`), which is not rendering. Swapping the engine (layered today,
-//! DirectComposition in M3.2) does not touch this file.
-//!
-//! All methods run on the single UI thread (the win-event hook and the message loop share it), so no locking is needed.
-//! Slow facts (the owning exe, whether it runs as administrator, the title bar's layout and icon) are read once per
-//! window, or again only when the window's size changes: a dragged window fires many location events.
+//! Hot-path discipline: during a drag or resize (`on_location`, `tick_drag`, `inject_frame`), we NEVER send a blocking
+//! cross-process message (`WM_GETTITLEBARINFOEX`), NEVER allocate a title string, and NEVER re-read window class/exe.
+//! Title-bar layout and disabled flags are queried ONCE per `(hwnd, dpi, zoomed)` and updated arithmetically
+//! (`Geo::for_frame`) on every move/resize, handing straight off to `DecorEngine::fast_move`.
 
 use crate::capgeo::{self, Geo};
 use crate::config::Config;
 use crate::engine::{self, DecorEngine, DecorInput};
 use crate::geometry::Rect;
+use crate::vsync::VsyncPacer;
 use crate::{chrome, geometry, native, rule, theme, winfacts};
 use std::collections::HashMap;
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, HICON};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, HICON, IsWindow, IsZoomed};
 
-/// Per-window facts that do not change while the window lives.
 struct Info {
     exe: String,
     drivable: bool,
 }
 
-/// Per-window state the tracker reads from Win32 (not the engine's render state).
 #[derive(Default)]
 struct Facts {
-    /// The title bar layout and the frame it was read at.
-    geo: Option<(Rect, Option<Geo>)>,
+    /// Cached title-bar layout + disabled flags and the `(dpi, zoomed)` they were measured at.
+    geo: Option<(u32, bool, Option<Geo>, [bool; 3])>,
     icon: Option<HICON>,
+    title: Option<String>,
     native: Option<native::Changed>,
+    frame: Rect,
+    dpi: u32,
+    zoomed: bool,
+    want_border: bool,
+    want_caption: bool,
+    active: bool,
 }
 
 pub struct Tracker {
     cfg: Config,
     win11: bool,
     engine: Box<dyn DecorEngine>,
-    /// The foreground window: its decor has the focused colours.
     foreground: isize,
     facts: HashMap<isize, Facts>,
     infos: HashMap<isize, Info>,
-    /// The DLL-injection manager (optional `inject` feature): loads the hook into opted-in apps for in-frame resize.
+    /// Window currently inside `MOVESIZESTART..MOVESIZEEND`, polled at exact DWM vblank by `vsync`.
+    dragging: Option<HWND>,
+    vsync: VsyncPacer,
     #[cfg(feature = "inject")]
     inject: crate::inject::Manager,
 }
@@ -58,21 +60,19 @@ impl Tracker {
             foreground,
             facts: HashMap::new(),
             infos: HashMap::new(),
+            dragging: None,
+            vsync: VsyncPacer::new(),
             #[cfg(feature = "inject")]
             inject: crate::inject::Manager::new(),
         }
     }
 
-    /// Re-reads the settings file into `self.cfg`, then re-evaluates every window, so a change in the settings window
-    /// (or a WinRust style change) takes effect at once without a restart.
     pub fn reload(&mut self) {
         self.cfg = Config::load();
         self.update_all();
     }
 
-    /// Re-evaluates one window: paints, moves and stacks its decor, or takes it off if the window no longer qualifies.
-    /// The frame comes from `visible_frame` (the WinEvent path). The injected fast path reuses `apply_frame` with the
-    /// rect the hook delivered in-frame.
+    /// Full re-evaluation of one window (first sight, focus, style, show, restore, DPI/zoom change).
     pub fn update(&mut self, hwnd: HWND) {
         let key = hwnd as isize;
         if hwnd.is_null() || winfacts::is_own_process(hwnd) {
@@ -88,9 +88,6 @@ impl Tracker {
             self.hide(hwnd);
             return;
         }
-        // If this exe is opted into injection, make sure the hook is loaded and subclassing the window. Once hooked,
-        // the window's resizes arrive in-frame through `inject_frame`; this WinEvent path still runs for moves,
-        // focus, z-order, etc. Injection failure is silent -- the window just keeps the WinEvent/overlay path.
         #[cfg(feature = "inject")]
         if self.cfg.should_inject(&info.exe) {
             self.inject.ensure(hwnd);
@@ -100,100 +97,162 @@ impl Tracker {
             self.hide(hwnd);
             return;
         };
-        self.apply_frame(hwnd, key, frame, drivable);
+        self.apply_frame(hwnd, key, frame, &facts, drivable);
     }
 
-    /// Applies the decor for `hwnd` at a known `frame`. Shared by the WinEvent path (`update`) and the injected
-    /// fast path (`inject_frame`): everything from the DPI/colours down that depends only on the frame.
-    fn apply_frame(&mut self, hwnd: HWND, key: isize, frame: Rect, drivable: bool) {
-        let facts = winfacts::read(hwnd);
+    /// Fast path for `EVENT_OBJECT_LOCATIONCHANGE`: skips all cross-process queries and allocations while dragging.
+    pub fn on_location(&mut self, hwnd: HWND) {
+        if hwnd.is_null() || winfacts::is_own_process(hwnd) {
+            return;
+        }
+        match geometry::visible_frame(hwnd) {
+            Some(frame) => self.fast_track(hwnd, frame),
+            None => self.hide(hwnd),
+        }
+    }
+
+    /// Title text changed: refresh only the cached title and re-apply.
+    pub fn on_name_change(&mut self, hwnd: HWND) {
+        if let Some(f) = self.facts.get_mut(&(hwnd as isize)) {
+            f.title = Some(chrome::title(hwnd));
+        }
+        self.update(hwnd);
+    }
+
+    pub fn drag_start(&mut self, hwnd: HWND) {
+        if !hwnd.is_null() && !winfacts::is_own_process(hwnd) {
+            self.dragging = Some(hwnd);
+            self.vsync.start();
+        }
+    }
+
+    pub fn drag_end(&mut self, hwnd: HWND) {
+        self.stop_drag_if(hwnd);
+        self.update(hwnd);
+    }
+
+    /// One DWM-vblank tick while `self.dragging` is active.
+    pub fn tick_drag(&mut self) {
+        self.vsync.ack();
+        let Some(hwnd) = self.dragging else {
+            self.vsync.stop();
+            return;
+        };
+        if unsafe { IsWindow(hwnd) } == 0 {
+            self.dragging = None;
+            self.vsync.stop();
+            return;
+        }
+        if let Some(frame) = geometry::visible_frame(hwnd) {
+            self.fast_track(hwnd, frame);
+        }
+    }
+
+    /// The injected fast path: the hook DLL delivered `frame` synchronously inside the app's resize loop.
+    #[cfg(feature = "inject")]
+    pub fn inject_frame(&mut self, hwnd: HWND, frame: Rect) {
+        if !self.infos.contains_key(&(hwnd as isize)) || !self.cfg.enabled || !self.inject.is_hooked(hwnd) {
+            return;
+        }
+        self.fast_track(hwnd, frame);
+    }
+
+    fn stop_drag_if(&mut self, hwnd: HWND) {
+        if self.dragging == Some(hwnd) {
+            self.dragging = None;
+            self.vsync.stop();
+        }
+    }
+
+    /// Zero-IPC move/resize fast path shared by `on_location`, `tick_drag`, and `inject_frame`.
+    fn fast_track(&mut self, hwnd: HWND, frame: Rect) {
+        let key = hwnd as isize;
+        if !self.facts.get(&key).is_some_and(|f| f.active) {
+            self.update(hwnd);
+            return;
+        }
+        let f = self.facts.get_mut(&key).unwrap();
+        if frame == f.frame {
+            return;
+        }
+        let zoomed = unsafe { IsZoomed(hwnd) } != 0;
+        let dpi = winfacts::dpi(hwnd);
+        if zoomed != f.zoomed || dpi != f.dpi || (self.cfg.filters.skip_fullscreen && geometry::is_fullscreen_rect(hwnd, frame)) {
+            self.update(hwnd);
+            return;
+        }
+        let geo = match f.geo {
+            Some((d, z, Some(g), dis)) => {
+                let ng = g.for_frame(frame);
+                f.geo = Some((d, z, Some(ng), dis));
+                Some(ng)
+            }
+            _ => None,
+        };
+        f.frame = frame;
+        if !self.engine.fast_move(hwnd, frame, geo.filter(|_| f.want_caption)) {
+            self.update(hwnd);
+        }
+    }
+
+    fn apply_frame(&mut self, hwnd: HWND, key: isize, frame: Rect, facts: &rule::WindowFacts, drivable: bool) {
         let dpi = winfacts::dpi(hwnd);
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
         let focused = key == self.foreground;
         let colors = theme::current();
 
-        // The ring uses the style's background colour (exactly the title-bar background), focused or not, when
-        // `follow_style`. "Show borders" (cfg.enabled) gates it; a maximized window never rings (rule::ring).
         let mut border = self.cfg.border;
         if border.follow_style {
             (border.active, border.inactive) = (colors.bg, colors.bg);
         }
-        let want_border = self.cfg.enabled && rule::ring(&facts);
+        let want_border = self.cfg.enabled && rule::ring(facts);
 
-        // The title-bar geometry. To stay responsive during a resize we avoid the blocking WM_GETTITLEBARINFOEX query:
-        // if the layout is already known and the HEIGHT is unchanged (the usual case while dragging an edge or corner),
-        // recompute it arithmetically from the new frame. We re-query only on first sight or a height change.
+        // Query WM_GETTITLEBARINFOEX ONCE per (hwnd, dpi, zoomed); every subsequent move/resize uses pure arithmetic.
         let f = self.facts.entry(key).or_default();
-        let geo = match f.geo {
-            Some((at, g)) if at.width() == frame.width() && at.height() == frame.height() => {
-                g.map(|g| g.shifted(frame.left - at.left, frame.top - at.top))
-            }
-            Some((at, Some(g))) if at.height() == frame.height() => Some(g.for_frame(frame)),
-            _ => chrome::inputs(hwnd, frame, scale).and_then(|i| capgeo::geo(&i)),
+        let (geo, disabled) = match f.geo {
+            Some((d, z, g, dis)) if d == dpi && z == facts.maximized => (g.map(|g| g.for_frame(frame)), dis),
+            _ => match chrome::inputs(hwnd, frame, scale) {
+                Some((inp, dis)) => (capgeo::geo(&inp), dis),
+                None => (None, [false; 3]),
+            },
         };
-        f.geo = Some((frame, geo));
+        f.geo = Some((dpi, facts.maximized, geo, disabled));
         let icon = *f.icon.get_or_insert_with(|| chrome::icon(hwnd));
+        let title = f.title.get_or_insert_with(|| chrome::title(hwnd)).clone();
         let want_caption = geo.is_some() && self.cfg.caption.enabled && !self.win11 && drivable;
+        (f.frame, f.dpi, f.zoomed, f.want_border, f.want_caption, f.active) =
+            (frame, dpi, facts.maximized, want_border, want_caption, want_border || want_caption);
 
         self.engine.apply(&DecorInput {
-            hwnd,
-            frame,
-            scale,
-            dpi,
-            focused,
-            win11: self.win11,
-            border,
-            want_border,
-            caption: self.cfg.caption,
-            geo,
-            want_caption,
-            title: &chrome::title(hwnd),
-            icon,
-            colors,
+            hwnd, frame, scale, dpi, focused, zoomed: facts.maximized, win11: self.win11, border, want_border,
+            caption: self.cfg.caption, geo, disabled, want_caption, title: &title, icon, colors,
         });
 
-        // Windows' own title bar underneath (dark mode on Win 10, caption colours on Win 11). Not rendering, so the
-        // tracker keeps it rather than the engine.
         let f = self.facts.get_mut(&key).unwrap();
         if geo.is_some() && self.cfg.caption.dark_native {
             let (bg, text) = (theme::colorref_of(colors.bg), theme::colorref_of(colors.text));
             f.native = native::apply(hwnd, self.win11, colors.dark, bg, text, f.native);
         } else if let Some(c) = f.native.take() {
-            native::restore(hwnd, c); // the toggle was turned off: put Windows' own title bar back
+            native::restore(hwnd, c);
         }
     }
 
-    /// The injected fast path: the hook in the app delivered `frame` in the same frame the window resized. Apply the
-    /// decor straight from it, skipping the laggy WinEvent round-trip. Only runs for a window we have already seen
-    /// (so its facts are cached) and only while injection is on.
-    #[cfg(feature = "inject")]
-    pub fn inject_frame(&mut self, hwnd: HWND, frame: Rect) {
-        let key = hwnd as isize;
-        let Some(info) = self.infos.get(&key) else { return }; // not yet tracked by the WinEvent path
-        if !self.cfg.enabled || !self.inject.is_hooked(hwnd) {
-            return;
-        }
-        let drivable = info.drivable;
-        self.apply_frame(hwnd, key, frame, drivable);
-    }
-
-    /// A new foreground window: it and the one before it repaint in their new colours, every other decor keeps its
-    /// pixels and is only re-stacked.
     pub fn focus(&mut self, hwnd: HWND) {
         self.foreground = hwnd as isize;
         self.update_all();
         self.update(hwnd);
     }
 
-    /// Every tracked window again (the WinRust style changed, or the focus moved).
     pub fn update_all(&mut self) {
         let keys: Vec<isize> = self.facts.keys().copied().collect();
         for k in keys {
+            if let Some(f) = self.facts.get_mut(&k) {
+                f.title = Some(chrome::title(k as HWND));
+            }
             self.update(k as HWND);
         }
     }
 
-    /// The z-order changed somewhere: put every decor back right above its window.
     pub fn restack_all(&mut self) {
         let keys: Vec<isize> = self.facts.keys().copied().collect();
         for k in keys {
@@ -201,27 +260,27 @@ impl Tracker {
         }
     }
 
-    /// Takes the decor off a window that was hidden, minimized or cloaked; it comes back on the next event. Windows'
-    /// own title bar keeps the WinRust look (it is put back on exit).
     pub fn hide(&mut self, hwnd: HWND) {
+        self.stop_drag_if(hwnd);
+        if let Some(f) = self.facts.get_mut(&(hwnd as isize)) {
+            f.active = false;
+        }
         self.engine.remove(hwnd);
     }
 
-    /// Forgets a destroyed window (its handle may be reused by a new one).
     pub fn remove(&mut self, hwnd: HWND) {
+        self.stop_drag_if(hwnd);
         self.engine.forget(hwnd);
         self.facts.remove(&(hwnd as isize));
         self.infos.remove(&(hwnd as isize));
-        // A destroyed window may have been the last one of an injected process; reap any process that has since
-        // exited so its handle is closed and it is not re-used stale.
         #[cfg(feature = "inject")]
         self.inject.forget_dead();
     }
 }
 
 impl Drop for Tracker {
-    /// On exit, Windows' own title bars go back to how the apps had them.
     fn drop(&mut self) {
+        self.vsync.stop();
         for (&k, f) in &self.facts {
             if let Some(c) = f.native {
                 native::restore(k as HWND, c);

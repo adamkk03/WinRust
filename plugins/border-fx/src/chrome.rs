@@ -18,8 +18,9 @@ fn rect(r: RECT) -> Rect {
     Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
 }
 
-/// Everything `capgeo::geo` needs, read from the live window. `None` if the app does not answer.
-pub fn inputs(hwnd: HWND, frame: Rect, scale: f32) -> Option<Inputs> {
+/// Everything `capgeo::geo` needs plus each button's disabled flag (`[min, max, close]`), read in ONE
+/// `WM_GETTITLEBARINFOEX` call so resizes never have to re-query the app. `None` if the app does not answer.
+pub fn inputs(hwnd: HWND, frame: Rect, scale: f32) -> Option<(Inputs, [bool; 3])> {
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let mut origin = POINT { x: 0, y: 0 };
@@ -40,25 +41,13 @@ pub fn inputs(hwnd: HWND, frame: Rect, scale: f32) -> Option<Inputs> {
         }
         // rgstate/rgrect: 0 title bar, 1 reserved, 2 minimize, 3 maximize, 4 help, 5 close; an invisible button is absent
         let button = |i: usize| if tb.rgstate[i] & STATE_INVISIBLE != 0 { Rect::default() } else { rect(tb.rgrect[i]) };
-        Some(Inputs { style, frame, client_top: origin.y, menu_top, buttons: [button(2), button(3), button(5)], scale })
+        let disabled = [2, 3, 5].map(|i| tb.rgstate[i] & STATE_UNAVAILABLE != 0);
+        Some((Inputs { style, frame, client_top: origin.y, menu_top, buttons: [button(2), button(3), button(5)], scale }, disabled))
     }
 }
 
 const STATE_INVISIBLE: u32 = 0x8000;
 const STATE_UNAVAILABLE: u32 = 0x0001;
-
-/// Which of minimize, maximize, close are greyed out (STATE_SYSTEM_UNAVAILABLE).
-pub fn disabled(hwnd: HWND) -> [bool; 3] {
-    unsafe {
-        let mut tb: TITLEBARINFOEX = std::mem::zeroed();
-        tb.cbSize = std::mem::size_of::<TITLEBARINFOEX>() as u32;
-        let mut res = 0usize;
-        if SendMessageTimeoutW(hwnd, WM_GETTITLEBARINFOEX, 0, &mut tb as *mut _ as isize, SMTO_ABORTIFHUNG | SMTO_BLOCK, TIMEOUT_MS, &mut res) == 0 {
-            return [false; 3];
-        }
-        [2, 3, 5].map(|i| tb.rgstate[i] & STATE_UNAVAILABLE != 0)
-    }
-}
 
 /// The window's title, read without sending it a message (InternalGetWindowText).
 pub fn title(hwnd: HWND) -> String {

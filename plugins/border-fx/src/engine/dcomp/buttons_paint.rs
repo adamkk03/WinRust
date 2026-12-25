@@ -14,12 +14,13 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{DWRITE_TEXT_ALIGNMENT_CENTER, IDWriteFactory};
 use windows_numerics::Matrix3x2;
 
-/// Draws the button strip into `dc` at atlas offset `(ox, oy)` with size `w` x `h`.
+/// Draws the button strip into `dc` at atlas offset `(ox, oy)` with size `w` x `h` on a transparent surface (the
+/// host's full-width `TitleVisual` background sits directly underneath inside the same visual tree).
 pub fn draw(dc: &ID2D1DeviceContext, dw: &IDWriteFactory, ox: f32, oy: f32, w: f32, h: f32, s: &State) -> bool {
     unsafe {
         dc.SetDpi(96.0, 96.0);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        dc.Clear(Some(&text::color(0xFF00_0000 | s.colors.bg)));
+        dc.Clear(Some(&text::color(0)));
     }
     let _ = w;
     match s.style {

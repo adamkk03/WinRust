@@ -97,7 +97,19 @@ impl Caption {
     /// window wider never changes the title layer -- no repaint on a horizontal resize, which is what made the top
     /// lag. It repaints only when the height, text, colour, focus or icon change.
     #[allow(clippy::too_many_arguments)]
-    pub fn place(&mut self, owner: HWND, geo: Geo, focused: bool, colors: Colors, scale: f32, cap: crate::config::Caption, text: &str, icon: HICON) {
+    pub fn place(
+        &mut self,
+        owner: HWND,
+        geo: Geo,
+        focused: bool,
+        colors: Colors,
+        scale: f32,
+        zoomed: bool,
+        disabled: [bool; 3],
+        cap: crate::config::Caption,
+        text: &str,
+        icon: HICON,
+    ) {
         // The title layer spans the whole bar (no gap to the buttons). To avoid re-rendering the text on a horizontal
         // resize, its Painted key ignores the width: the icon + left-aligned text do not move when the window only
         // grows wider, so a width-only change just resizes the layer and re-fills the (solid) background -- no text
@@ -111,7 +123,7 @@ impl Caption {
         } else {
             self.title.move_to(r);
         }
-        self.buttons.place(owner, geo, focused, colors, scale, cap);
+        self.buttons.place(owner, geo, focused, colors, scale, zoomed, disabled, cap);
     }
 
 

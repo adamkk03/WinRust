@@ -49,12 +49,6 @@ impl Geo {
         self.slots.iter().position(|s| s.is_some_and(|(a, b)| x >= a && x < b))
     }
 
-    /// The same geometry moved by `dx`, `dy` (a window that moved without changing size).
-    pub fn shifted(&self, dx: i32, dy: i32) -> Geo {
-        let m = |r: Rect| Rect { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy };
-        Geo { bar: m(self.bar), buttons: m(self.buttons), slots: self.slots }
-    }
-
     /// This title bar recomputed for a new frame WITHOUT asking the app again. The caption buttons stay the same size,
     /// pinned to the right edge (as every standard title bar lays them out), and the title fills the rest. Used during
     /// a resize so a blocking WM_GETTITLEBARINFOEX is not sent on every size change -- only the height change (rare
@@ -151,14 +145,6 @@ mod tests {
         i.buttons[1] = Rect::default();
         let g = geo(&i).unwrap();
         assert_eq!(g.slots, [None, None, Some((0, 59))]);
-    }
-
-    #[test]
-    fn moving_keeps_the_shape() {
-        let g = geo(&winforms()).unwrap();
-        let m = g.shifted(10, -5);
-        assert_eq!(m.bar, r(395, 246, 1175, 284));
-        assert_eq!(m.slots, g.slots);
     }
 
     #[test]

@@ -71,6 +71,11 @@ pub fn is_fullscreen(hwnd: HWND) -> bool {
     let Some(frame) = visible_frame(hwnd) else {
         return false;
     };
+    is_fullscreen_rect(hwnd, frame)
+}
+
+/// Same check as [`is_fullscreen`] when the caller already read `frame` (avoids a second DWM query).
+pub fn is_fullscreen_rect(hwnd: HWND, frame: Rect) -> bool {
     let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     if mon.is_null() {
         return false;

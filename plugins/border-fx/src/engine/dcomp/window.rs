@@ -1,22 +1,22 @@
-//! One decorated window's DirectComposition host: a transparent, click-through host window the compositor targets,
-//! with a root visual holding the border ring visual and (when the window has a standard title bar) the title visual.
+//! One unified DirectComposition host per decorated window: border ring (9-slice), title bar (full-width bg + icon/text),
+//! and caption buttons ALL live inside a single `IDCompositionTarget` on a single click-through HWND.
 //!
-//! `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT` makes the whole host click-through across processes
-//! without a `SetWindowRgn` cutout (which would clip the title visual inside the ring hole), so dragging,
-//! double-clicking and the right-click system menu pass straight through to the app while the GPU composites both ring
-//! and title in a single `Commit()`.
+//! Because every visible pixel is part of ONE visual tree committed in ONE `Commit()`, the border, title bar and buttons
+//! can NEVER tear, separate, or leave a black gap during aggressive resizing. Every resize is pure GPU transforms +
+//! offsets with zero `BeginDraw`.
 
+use super::buttons::ButtonsVisual;
 use super::device::Devices;
-use super::ring;
+use super::ring::RingVisual;
 use super::title::{TitleSpec, TitleVisual};
+use crate::capgeo::Geo;
+use crate::engine::DecorInput;
 use crate::geometry::Rect;
 use crate::look::Look;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVirtualSurface, IDCompositionVisual2};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
-use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual2};
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDPREV, GetWindow, HWND_TOP, RegisterClassW, SWP_NOACTIVATE,
@@ -29,7 +29,12 @@ fn class() -> *const u16 {
     NAME.get_or_init(|| {
         let n: Vec<u16> = "WinRustBorderFXDComp".encode_utf16().chain([0]).collect();
         unsafe {
-            let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: GetModuleHandleW(null()), lpszClassName: n.as_ptr(), ..std::mem::zeroed() };
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(proc_),
+                hInstance: GetModuleHandleW(null()),
+                lpszClassName: n.as_ptr(),
+                ..std::mem::zeroed()
+            };
             RegisterClassW(&wc);
         }
         n
@@ -41,29 +46,21 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
-/// The DComp host for one window: border ring + optional click-through title bar visual.
+/// The single unified DComp host for one window: 9-slice border + full-width title bar + caption buttons.
 pub struct Host {
     hwnd: HWND,
     _target: IDCompositionTarget,
     root: IDCompositionVisual2,
-    border: IDCompositionVisual2,
-    /// One virtual surface for the border's whole life: `Resize` grows it in place without reallocating the backing
-    /// store (the per-event `CreateSurface` + `SetContent` of M3.2 was the race that caused blank/stale frames).
-    surface: IDCompositionVirtualSurface,
-    /// Whether `surface` is currently bound to `border` (detached when maximized or borders are toggled off).
-    border_bound: bool,
-    /// How big the virtual surface has been grown to (grown, never shrunk).
-    cap: (i32, i32),
-    /// The look its surface was painted with, and the host rect it sits at; `None` until the first paint.
-    look: Option<Look>,
-    /// The click-through title bar visual, attached above `border` when this window has a replaced standard caption.
+    ring: RingVisual,
     title: Option<TitleVisual>,
+    buttons: Option<ButtonsVisual>,
+    pad: i32,
+    has_border: bool,
     rect: Rect,
     visible: bool,
 }
 
 impl Host {
-    /// A hidden click-through host window targeted by the compositor, with an empty root + border visual.
     pub fn new(dev: &Devices) -> Option<Host> {
         let hwnd = unsafe {
             CreateWindowExW(
@@ -79,31 +76,26 @@ impl Host {
             return None;
         }
         let host = windows::Win32::Foundation::HWND(hwnd as _);
-        type Built = (IDCompositionTarget, IDCompositionVisual2, IDCompositionVisual2, IDCompositionVirtualSurface);
-        let make = || -> windows::core::Result<Built> {
+        let make = || -> windows::core::Result<(IDCompositionTarget, IDCompositionVisual2, RingVisual)> {
             let target = unsafe { dev.dcomp.CreateTargetForHwnd(host, true) }?;
             let root = unsafe { dev.dcomp.CreateVisual() }?;
-            let border = unsafe { dev.dcomp.CreateVisual() }?;
-            // One virtual surface for the visual's life; it is Resized and redrawn in place, never replaced.
-            let surface: IDCompositionVirtualSurface =
-                unsafe { dev.dcomp.CreateVirtualSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) }?;
+            let ring = RingVisual::new(dev).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
             unsafe {
-                root.AddVisual(&border, false, None)?;
+                root.AddVisual(ring.visual(), false, None)?;
                 target.SetRoot(&root)?;
             }
-            Ok((target, root, border, surface))
+            Ok((target, root, ring))
         };
         match make() {
-            Ok((_target, root, border, surface)) => Some(Host {
+            Ok((_target, root, ring)) => Some(Host {
                 hwnd,
                 _target,
                 root,
-                border,
-                surface,
-                border_bound: false,
-                cap: (0, 0),
-                look: None,
+                ring,
                 title: None,
+                buttons: None,
+                pad: 0,
+                has_border: false,
                 rect: Rect::default(),
                 visible: false,
             }),
@@ -114,71 +106,97 @@ impl Host {
         }
     }
 
-    /// Updates the host around `frame` with optional `border` ring and optional `title` bar. Geometry always tracks the
-    /// window first so a transient GPU render miss never leaves the overlay frozen off to the side.
-    pub fn place(&mut self, dev: &Devices, frame: Rect, border: Option<Look>, title: Option<TitleSpec>) -> bool {
+    /// Full update: positions the single host window and updates the 9-slice ring, title bar, and caption buttons.
+    pub fn place(&mut self, dev: &mut Devices, input: &DecorInput, border: Option<Look>, cap_geo: Option<Geo>) -> bool {
         let pad = border.map_or(0, |l| l.pad);
-        let r = Rect { left: frame.left - pad, top: frame.top - pad, right: frame.right + pad, bottom: frame.bottom + pad };
+        let r = Rect {
+            left: input.frame.left - pad,
+            top: input.frame.top - pad,
+            right: input.frame.right + pad,
+            bottom: input.frame.bottom + pad,
+        };
         let (w, h) = (r.width(), r.height());
         if w <= 0 || h <= 0 {
             return false;
         }
-        let resized = w != self.rect.width() || h != self.rect.height();
 
-        let flags = if self.visible { SWP_NOZORDER | SWP_NOACTIVATE } else { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW };
-        unsafe { SetWindowPos(self.hwnd, null_mut(), r.left, r.top, w, h, flags) };
-        self.rect = r;
-        self.visible = true;
+        if r != self.rect {
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            unsafe { SetWindowPos(self.hwnd, null_mut(), r.left, r.top, w, h, flags) };
+            self.rect = r;
+        }
+        self.pad = pad;
 
         let mut ok = true;
         match border {
             Some(look) => {
-                if !self.border_bound {
-                    if unsafe { self.border.SetContent(&self.surface) }.is_ok() {
-                        self.border_bound = true;
-                    } else {
-                        ok = false;
-                    }
-                }
-                let clip = D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
-                let _ = unsafe { self.border.SetClip2(&clip) };
-                if resized || self.look != Some(look) {
-                    if self.render_border(w, h, &look) {
-                        self.look = Some(look);
-                    } else {
-                        ok = false;
-                    }
+                self.has_border = true;
+                if !self.ring.update(dev, w, h, look) {
+                    ok = false;
                 }
             }
             None => {
-                if self.border_bound {
-                    let _ = unsafe { self.border.SetContent(None::<&windows::core::IUnknown>) };
-                    self.border_bound = false;
-                }
-                self.look = None;
+                self.has_border = false;
+                self.ring.hide();
             }
         }
 
-        match title {
-            Some(spec) => {
+        match cap_geo {
+            Some(g) => {
                 if self.title.is_none() {
                     if let Some(t) = TitleVisual::new(dev) {
-                        if unsafe { self.root.AddVisual(t.visual(), true, &self.border) }.is_ok() {
+                        if unsafe { self.root.AddVisual(t.visual(), true, self.ring.visual()) }.is_ok() {
                             self.title = Some(t);
                         }
                     }
                 }
+                if self.buttons.is_none() {
+                    if let Some(b) = ButtonsVisual::new(dev) {
+                        let anchor = self.title.as_ref().map_or(self.ring.visual(), |t| t.visual());
+                        if unsafe { self.root.AddVisual(b.visual(), true, anchor) }.is_ok() {
+                            self.buttons = Some(b);
+                        }
+                    }
+                }
                 if let Some(t) = self.title.as_mut() {
-                    let lx = (spec.rect.left - r.left) as f32;
-                    let ly = (spec.rect.top - r.top) as f32;
+                    let spec = TitleSpec {
+                        bar: g.bar,
+                        title_w: g.title().width(),
+                        text: input.title,
+                        icon: input.icon,
+                        focused: input.focused,
+                        colors: input.colors,
+                        scale: input.scale,
+                    };
+                    let lx = (g.bar.left - r.left) as f32;
+                    let ly = (g.bar.top - r.top) as f32;
                     if !t.update(dev, lx, ly, &spec) {
                         ok = false;
                     }
                 } else {
                     ok = false;
                 }
+                if let Some(b) = self.buttons.as_mut() {
+                    b.update(
+                        input.hwnd,
+                        r.left,
+                        r.top,
+                        g,
+                        input.focused,
+                        input.colors,
+                        input.scale,
+                        input.zoomed,
+                        input.disabled,
+                        input.caption,
+                    );
+                } else {
+                    ok = false;
+                }
             }
             None => {
+                if let Some(b) = self.buttons.take() {
+                    let _ = unsafe { self.root.RemoveVisual(b.visual()) };
+                }
                 if let Some(t) = self.title.take() {
                     let _ = unsafe { self.root.RemoveVisual(t.visual()) };
                 }
@@ -187,52 +205,59 @@ impl Host {
         ok
     }
 
-    /// Redraws the ring into the persistent virtual surface, growing it first if the window outgrew it.
-    fn render_border(&mut self, w: i32, h: i32, look: &Look) -> bool {
+    /// Zero-paint resize fast path: moves the single host window and updates 9-slice + title + button GPU transforms
+    /// atomically. Returns `false` only if caption truncation changed or caption presence toggled.
+    pub fn fast_move(&mut self, frame: Rect, cap_geo: Option<Geo>) -> bool {
+        if cap_geo.is_some() != self.title.is_some() {
+            return false;
+        }
+        let r = Rect {
+            left: frame.left - self.pad,
+            top: frame.top - self.pad,
+            right: frame.right + self.pad,
+            bottom: frame.bottom + self.pad,
+        };
+        let (w, h) = (r.width(), r.height());
         if w <= 0 || h <= 0 {
             return false;
         }
-        if w > self.cap.0 || h > self.cap.1 {
-            let (nw, nh) = (w.max(self.cap.0), h.max(self.cap.1));
-            if unsafe { self.surface.Resize(nw as u32, nh as u32) }.is_err() {
+        if let Some(g) = cap_geo {
+            let (Some(t), Some(b)) = (self.title.as_mut(), self.buttons.as_mut()) else { return false };
+            let lx = (g.bar.left - r.left) as f32;
+            let ly = (g.bar.top - r.top) as f32;
+            if !t.fast_layout(lx, ly, g.bar.width(), g.title().width(), g.bar.height()) {
                 return false;
             }
-            self.cap = (nw, nh);
-        }
-        let draw = || -> windows::core::Result<()> {
-            let update = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
-            let mut offset = POINT { x: 0, y: 0 };
-            let dc: windows::Win32::Graphics::Direct2D::ID2D1DeviceContext =
-                unsafe { self.surface.BeginDraw(Some(&update as *const _ as *const _), &mut offset as *mut _ as *mut _) }?;
-            let ok = ring::draw(&dc, offset.x as f32, offset.y as f32, w as f32, h as f32, look);
-            unsafe { self.surface.EndDraw() }?;
-            if !ok {
-                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            if !b.fast_move(r.left, r.top, g) {
+                return false;
             }
-            Ok(())
-        };
-        draw().is_ok()
+        }
+        if r != self.rect {
+            unsafe { SetWindowPos(self.hwnd, null_mut(), r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+            self.rect = r;
+        }
+        if self.has_border {
+            self.ring.layout(w, h);
+        }
+        true
     }
 
-    /// The host window, so the caption buttons can stack above it.
-    pub fn hwnd(&self) -> HWND {
-        self.hwnd
-    }
-
-    /// Stacks the host right above `below` (showing it in the same call so a hidden window is not lifted to the top).
+    /// Stacks this host right above `below`, and the invisible button catcher (if any) right above the host.
     pub fn stack_above(&mut self, below: HWND) {
         unsafe {
             let prev = GetWindow(below, GW_HWNDPREV);
-            if prev == self.hwnd && self.visible {
-                return;
+            if prev != self.hwnd || !self.visible {
+                let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                if prev == self.hwnd {
+                    flags |= SWP_NOZORDER;
+                }
+                SetWindowPos(self.hwnd, if prev.is_null() { HWND_TOP } else { prev }, 0, 0, 0, 0, flags);
+                self.visible = true;
             }
-            let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-            if prev == self.hwnd {
-                flags |= SWP_NOZORDER;
-            }
-            SetWindowPos(self.hwnd, if prev.is_null() { HWND_TOP } else { prev }, 0, 0, 0, 0, flags);
         }
-        self.visible = true;
+        if let Some(b) = self.buttons.as_mut() {
+            b.stack_above(self.hwnd);
+        }
     }
 }
 

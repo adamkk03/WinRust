@@ -54,7 +54,18 @@ impl DecorEngine for LayeredEngine {
                     d.caption = Caption::new(input.hwnd);
                 }
                 if let Some(c) = d.caption.as_mut() {
-                    c.place(input.hwnd, g, input.focused, input.colors, input.scale, input.caption, input.title, input.icon);
+                    c.place(
+                        input.hwnd,
+                        g,
+                        input.focused,
+                        input.colors,
+                        input.scale,
+                        input.zoomed,
+                        input.disabled,
+                        input.caption,
+                        input.title,
+                        input.icon,
+                    );
                 }
             }
             _ => d.caption = None,

@@ -1,22 +1,20 @@
-//! The title bar as a pure DirectComposition visual subtree under the border host (no window of its own).
+//! The title bar as a pure DirectComposition visual subtree under the unified `Host` (no window of its own).
 //!
 //! Two child visuals under a positioned, clipped container `root`:
-//! - `bg` — a tiny 4x4 solid-colour surface scaled on the GPU to `(w, h)` with nearest-neighbour sampling. Resizing
-//!   the window only updates its 2D scale transform — zero CPU repaint.
-//! - `fg` — a persistent virtual surface holding the icon + title text on a transparent background. Measured once per
-//!   content change to its natural width: while the title bar is at least that wide, resizing NEVER repaints `fg` at
-//!   all. Only when the window shrinks narrower than the title (so character ellipsis kicks in) does `fg` repaint at
-//!   the clamped width.
+//! - `bg` — the shared 4x4 solid-colour tile (`Devices::solid`) scaled on the GPU across the **ENTIRE `geo.bar`**
+//!   (behind BOTH the title text AND the caption buttons) so a black gap between title and buttons is impossible.
+//! - `fg` — a persistent virtual surface holding the icon + title text on a transparent background, clipped to
+//!   `geo.title().width()` so text never overlaps the buttons. Measured once per content change to its natural width:
+//!   while the title fits, resizing NEVER repaints `fg` at all (`fast_layout` does zero `BeginDraw`).
 
-use super::device::Devices;
+use super::device::{Devices, SOLID_TEX};
 use super::text;
 use crate::geometry::Rect;
 use crate::theme::Colors;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_INTERPOLATION_MODE_LINEAR, ID2D1DeviceContext};
 use windows::Win32::Graphics::DirectComposition::{
-    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionSurface, IDCompositionVirtualSurface,
-    IDCompositionVisual2,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionVirtualSurface, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_LEADING;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
@@ -24,11 +22,12 @@ use windows_numerics::Matrix3x2;
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 
-const BG_TEX: i32 = 4;
-
 /// Everything needed to update a window's title visual for one frame.
 pub struct TitleSpec<'a> {
-    pub rect: Rect,
+    /// Full title-bar rect (`geo.bar`, including behind the caption buttons).
+    pub bar: Rect,
+    /// Title-only width (`geo.title().width()`, stopping before the buttons).
+    pub title_w: i32,
     pub text: &'a str,
     pub icon: HICON,
     pub focused: bool,
@@ -36,7 +35,6 @@ pub struct TitleSpec<'a> {
     pub scale: f32,
 }
 
-/// Content key for `fg`; a repaint happens only when this changes or truncation width changes.
 #[derive(Clone, PartialEq)]
 struct Painted {
     h: i32,
@@ -46,10 +44,9 @@ struct Painted {
     scale: u32,
 }
 
-/// Pure decision: given the bar width `bar_w`, the title's natural width `natural_w`, and the width `drawn_w` last
-/// rendered into `fg`, returns the width to render at (`Some(w)`) or `None` if the existing GPU surface stays as-is.
-fn fg_repaint_width(content_changed: bool, bar_w: i32, natural_w: i32, drawn_w: i32) -> Option<i32> {
-    let want = bar_w.min(natural_w).max(1);
+/// Pure decision: returns the width to render `fg` at, or `None` if the existing GPU surface stays as-is.
+fn fg_repaint_width(content_changed: bool, title_w: i32, natural_w: i32, drawn_w: i32) -> Option<i32> {
+    let want = title_w.min(natural_w).max(1);
     if content_changed || want != drawn_w { Some(want) } else { None }
 }
 
@@ -57,7 +54,6 @@ fn fg_repaint_width(content_changed: bool, bar_w: i32, natural_w: i32, drawn_w: 
 pub struct TitleVisual {
     root: IDCompositionVisual2,
     bg_vis: IDCompositionVisual2,
-    bg_surf: IDCompositionSurface,
     bg_color: Option<u32>,
     fg_vis: IDCompositionVisual2,
     fg_surf: IDCompositionVirtualSurface,
@@ -65,23 +61,18 @@ pub struct TitleVisual {
     painted: Option<Painted>,
     natural_w: i32,
     drawn_w: i32,
+    last_h: i32,
 }
 
 impl TitleVisual {
-    /// Builds the `root -> [bg, fg]` visual subtree (not yet attached to the host's root).
     pub fn new(dev: &Devices) -> Option<TitleVisual> {
         let make = || -> windows::core::Result<TitleVisual> {
             let root = unsafe { dev.dcomp.CreateVisual() }?;
             let bg_vis = unsafe { dev.dcomp.CreateVisual() }?;
-            let bg_surf = unsafe {
-                dev.dcomp.CreateSurface(BG_TEX as u32, BG_TEX as u32, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)
-            }?;
             unsafe {
                 bg_vis.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)?;
-                bg_vis.SetContent(&bg_surf)?;
                 root.AddVisual(&bg_vis, false, None)?;
             }
-
             let fg_vis = unsafe { dev.dcomp.CreateVisual() }?;
             let fg_surf = unsafe {
                 dev.dcomp.CreateVirtualSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)
@@ -93,7 +84,6 @@ impl TitleVisual {
             Ok(TitleVisual {
                 root,
                 bg_vis,
-                bg_surf,
                 bg_color: None,
                 fg_vis,
                 fg_surf,
@@ -101,6 +91,7 @@ impl TitleVisual {
                 painted: None,
                 natural_w: 1,
                 drawn_w: 0,
+                last_h: 0,
             })
         };
         make().ok()
@@ -110,25 +101,36 @@ impl TitleVisual {
         &self.root
     }
 
-    /// Positions the title at host-local `(lx, ly)` with size `(w, h)` and updates its surfaces only when needed.
-    pub fn update(&mut self, dev: &Devices, lx: f32, ly: f32, spec: &TitleSpec) -> bool {
-        let (w, h) = (spec.rect.width(), spec.rect.height());
-        if w <= 0 || h <= 0 {
-            let clip = D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
-            let _ = unsafe { self.root.SetClip2(&clip) };
+    /// Zero-paint resize fast path: updates `root` offset/clip and `bg_vis` scale on the GPU. Returns `false` only if
+    /// height changed or truncation/ellipsis state changed (so the caller falls back to full `update`).
+    pub fn fast_layout(&mut self, lx: f32, ly: f32, bar_w: i32, title_w: i32, h: i32) -> bool {
+        if self.painted.is_none() || h != self.last_h || bar_w <= 0 || h <= 0 {
+            return false;
+        }
+        if fg_repaint_width(false, title_w, self.natural_w, self.drawn_w).is_some() {
+            return false;
+        }
+        self.apply_geometry(lx, ly, bar_w, title_w, h);
+        true
+    }
+
+    /// Full update: positions the bar, binds the shared solid background, and repaints `fg` only when content or
+    /// ellipsis truncation changed.
+    pub fn update(&mut self, dev: &mut Devices, lx: f32, ly: f32, spec: &TitleSpec) -> bool {
+        let (bar_w, h) = (spec.bar.width(), spec.bar.height());
+        if bar_w <= 0 || h <= 0 {
+            let empty = D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
+            let _ = unsafe { self.root.SetClip2(&empty) };
             return true;
         }
-        let clip = D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
-        let scale_mat = Matrix3x2 { M11: w as f32 / BG_TEX as f32, M12: 0.0, M21: 0.0, M22: h as f32 / BG_TEX as f32, M31: 0.0, M32: 0.0 };
-        unsafe {
-            let _ = self.root.SetOffsetX2(lx);
-            let _ = self.root.SetOffsetY2(ly);
-            let _ = self.root.SetClip2(&clip);
-            let _ = self.bg_vis.SetTransform2(&scale_mat);
-        }
+        self.apply_geometry(lx, ly, bar_w, spec.title_w, h);
 
-        if self.bg_color != Some(spec.colors.bg) && self.paint_bg(spec.colors.bg) {
-            self.bg_color = Some(spec.colors.bg);
+        if self.bg_color != Some(spec.colors.bg) {
+            if let Some(tile) = dev.solid(0xFF00_0000 | spec.colors.bg) {
+                if unsafe { self.bg_vis.SetContent(&tile) }.is_ok() {
+                    self.bg_color = Some(spec.colors.bg);
+                }
+            }
         }
 
         let fg_rgb = if spec.focused { spec.colors.text } else { spec.colors.dim };
@@ -155,7 +157,8 @@ impl TitleVisual {
             fmt = f;
         }
 
-        let Some(target_w) = fg_repaint_width(content_changed, w, self.natural_w, self.drawn_w) else {
+        let Some(target_w) = fg_repaint_width(content_changed, spec.title_w, self.natural_w, self.drawn_w) else {
+            self.last_h = h;
             return true;
         };
 
@@ -169,19 +172,28 @@ impl TitleVisual {
         }
         self.painted = Some(want);
         self.drawn_w = target_w;
+        self.last_h = h;
         true
     }
 
-    fn paint_bg(&self, rgb: u32) -> bool {
-        let draw = || -> windows::core::Result<()> {
-            let update = RECT { left: 0, top: 0, right: BG_TEX, bottom: BG_TEX };
-            let mut off = POINT { x: 0, y: 0 };
-            let dc: ID2D1DeviceContext =
-                unsafe { self.bg_surf.BeginDraw(Some(&update as *const _ as *const _), &mut off as *mut _ as *mut _) }?;
-            unsafe { dc.Clear(Some(&text::color(0xFF00_0000 | rgb))) };
-            unsafe { self.bg_surf.EndDraw() }
+    fn apply_geometry(&self, lx: f32, ly: f32, bar_w: i32, title_w: i32, h: i32) {
+        let bar_clip = D2D_RECT_F { left: 0.0, top: 0.0, right: bar_w as f32, bottom: h as f32 };
+        let fg_clip = D2D_RECT_F { left: 0.0, top: 0.0, right: title_w.max(0).min(self.drawn_w.max(title_w)) as f32, bottom: h as f32 };
+        let scale_mat = Matrix3x2 {
+            M11: bar_w as f32 / SOLID_TEX as f32,
+            M12: 0.0,
+            M21: 0.0,
+            M22: h as f32 / SOLID_TEX as f32,
+            M31: 0.0,
+            M32: 0.0,
         };
-        draw().is_ok()
+        unsafe {
+            let _ = self.root.SetOffsetX2(lx);
+            let _ = self.root.SetOffsetY2(ly);
+            let _ = self.root.SetClip2(&bar_clip);
+            let _ = self.bg_vis.SetTransform2(&scale_mat);
+            let _ = self.fg_vis.SetClip2(&fg_clip);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -205,7 +217,7 @@ impl TitleVisual {
             }
             self.fg_cap = (nw, nh);
         }
-        let clip = D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
+        let clip = D2D_RECT_F { left: 0.0, top: 0.0, right: w.min(spec.title_w.max(0)) as f32, bottom: h as f32 };
         let _ = unsafe { self.fg_vis.SetClip2(&clip) };
 
         let draw = || -> windows::core::Result<()> {
@@ -255,9 +267,7 @@ mod tests {
 
     #[test]
     fn widening_past_natural_width_never_repaints() {
-        // First draw at natural width 180 inside a 600 px bar.
         assert_eq!(fg_repaint_width(true, 600, 180, 0), Some(180));
-        // Widening or shrinking while still >= 180 needs no repaint.
         assert_eq!(fg_repaint_width(false, 900, 180, 180), None);
         assert_eq!(fg_repaint_width(false, 200, 180, 180), None);
         assert_eq!(fg_repaint_width(false, 180, 180, 180), None);
@@ -267,26 +277,26 @@ mod tests {
     fn shrinking_below_natural_width_repaints_for_ellipsis_and_recovers() {
         assert_eq!(fg_repaint_width(false, 120, 180, 180), Some(120));
         assert_eq!(fg_repaint_width(false, 90, 180, 120), Some(90));
-        // Growing back above 180 repaints once at 180, then stops again.
         assert_eq!(fg_repaint_width(false, 400, 180, 90), Some(180));
         assert_eq!(fg_repaint_width(false, 500, 180, 180), None);
     }
 
     #[test]
     fn title_visual_and_host_build_and_render_hidden() {
-        let Some(dev) = Devices::create() else { return };
-        // Hidden host window: verifies WS_EX_NOREDIRECTIONBITMAP|WS_EX_LAYERED|WS_EX_TRANSPARENT + DComp target.
+        let Some(mut dev) = Devices::create() else { return };
         let host = super::super::window::Host::new(&dev).expect("Host::new");
         let mut tv = TitleVisual::new(&dev).expect("TitleVisual::new");
         let spec = TitleSpec {
-            rect: Rect { left: 10, top: 10, right: 410, bottom: 42 },
-            text: "BorderFX — M3.3a title visual test",
+            bar: Rect { left: 10, top: 10, right: 560, bottom: 42 },
+            title_w: 380,
+            text: "BorderFX — unified DComp title visual test",
             icon: std::ptr::null_mut(),
             focused: true,
             colors: crate::theme::current(),
             scale: 1.25,
         };
-        assert!(tv.update(&dev, 2.0, 2.0, &spec));
+        assert!(tv.update(&mut dev, 2.0, 2.0, &spec));
+        assert!(tv.fast_layout(2.0, 2.0, 700, 520, 32));
         assert!(dev.commit());
         drop(host);
     }

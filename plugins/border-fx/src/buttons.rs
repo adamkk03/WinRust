@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IsZoomed, MA_NOACTIVATE, PostMessageW, SC_CLOSE, SC_MAXIMIZE,
+    DefWindowProcW, MA_NOACTIVATE, PostMessageW, SC_CLOSE, SC_MAXIMIZE,
     SC_MINIMIZE, SC_RESTORE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SYSCOMMAND,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
@@ -63,8 +63,19 @@ impl Buttons {
         Some(Buttons { layer })
     }
 
-    pub fn place(&mut self, owner: HWND, geo: Geo, focused: bool, colors: Colors, scale: f32, cap: crate::config::Caption) {
-        let (s, changed) = sync_state(self.layer.hwnd, owner, geo, focused, colors, scale, cap);
+    #[allow(clippy::too_many_arguments)]
+    pub fn place(
+        &mut self,
+        owner: HWND,
+        geo: Geo,
+        focused: bool,
+        colors: Colors,
+        scale: f32,
+        zoomed: bool,
+        disabled: [bool; 3],
+        cap: crate::config::Caption,
+    ) {
+        let (s, changed) = sync_state(self.layer.hwnd, owner, geo, focused, colors, scale, zoomed, disabled, cap);
         if changed {
             push(&mut self.layer, &s);
         } else {
@@ -85,7 +96,8 @@ impl Drop for Buttons {
 }
 
 /// Syncs the thread-local button state for `hwnd` from the latest tracker update, returning `(state, needs_repaint)`.
-/// Shared by the layered fallback (`Buttons`) and the DirectComposition host (`engine::dcomp::buttons`).
+/// Takes cached `zoomed` and `disabled` flags so resize never sends a blocking `WM_GETTITLEBARINFOEX` to the app.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_state(
     hwnd: HWND,
     owner: HWND,
@@ -93,11 +105,11 @@ pub(crate) fn sync_state(
     focused: bool,
     colors: Colors,
     scale: f32,
+    zoomed: bool,
+    disabled: [bool; 3],
     cap: crate::config::Caption,
 ) -> (State, bool) {
     let key = hwnd as isize;
-    let zoomed = unsafe { IsZoomed(owner) } != 0;
-    let disabled = crate::chrome::disabled(owner);
     let (style, mac_color, mac_colored, mac_always) =
         (cap.button_style, cap.mac_color, cap.mac_colored_buttons, cap.mac_always_colored);
     STATES.with_borrow_mut(|m| {
@@ -135,6 +147,15 @@ pub(crate) fn sync_state(
         m.insert(key, s);
         (s, !looks_same)
     })
+}
+
+/// Fast-path geometry-only update for a resize: keeps the visual state untouched and only moves `s.geo`.
+pub(crate) fn update_geo(hwnd: HWND, geo: Geo) {
+    STATES.with_borrow_mut(|m| {
+        if let Some(s) = m.get_mut(&(hwnd as isize)) {
+            s.geo = geo;
+        }
+    });
 }
 
 /// Removes a button window's hover/press state on drop.
