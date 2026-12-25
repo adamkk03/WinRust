@@ -55,6 +55,7 @@ pub struct Settings {
     pub strength: u32,
     pub replace_titlebars: bool,
     pub style_titlebar: bool,
+    pub mica_titlebar: bool,
     pub dark_native: bool,
     pub skip_fullscreen: bool,
     pub vsync_pacer: bool,
@@ -80,7 +81,7 @@ impl Default for Settings {
         Settings {
             enabled: true, follow_style: true, match_app_color: true, effect: Effect::Solid, aurora: false,
             active_color: 0x5B8DEF, secondary_color: 0x8B5CF6, inactive_color: 0x2E2E32, blur: 14, strength: 80,
-            replace_titlebars: true, style_titlebar: true, dark_native: true, skip_fullscreen: true, vsync_pacer: true,
+            replace_titlebars: true, style_titlebar: true, mica_titlebar: true, dark_native: true, skip_fullscreen: true, vsync_pacer: true,
             mac_colored_buttons: false, mac_always_colored: false,
             button_layout: ButtonLayout::Centered, btn: ButtonLayout::Centered.preset(), saved_btn: None,
             width: 2, radius: 8, deny_exe: Vec::new(),
@@ -101,15 +102,16 @@ pub const T_MATCH_APP_COLOR: usize = 2;
 pub const T_AURORA: usize = 3;
 pub const T_REPLACE_TITLEBARS: usize = 4;
 pub const T_STYLE_TITLEBAR: usize = 5;
-pub const T_DARK_NATIVE: usize = 6;
-pub const T_MAC_COLORED: usize = 7;
-pub const T_MAC_ALWAYS: usize = 8;
-pub const T_SKIP_FULLSCREEN: usize = 9;
-pub const T_VSYNC_PACER: usize = 10;
+pub const T_MICA_TITLEBAR: usize = 6;
+pub const T_DARK_NATIVE: usize = 7;
+pub const T_MAC_COLORED: usize = 8;
+pub const T_MAC_ALWAYS: usize = 9;
+pub const T_SKIP_FULLSCREEN: usize = 10;
+pub const T_VSYNC_PACER: usize = 11;
 #[cfg(feature = "inject")]
-pub const T_INJECT_ENABLED: usize = 11;
+pub const T_INJECT_ENABLED: usize = 12;
 #[cfg(feature = "inject")]
-pub const T_INJECT_ALL: usize = 12;
+pub const T_INJECT_ALL: usize = 13;
 
 pub const TOGGLES: &[Toggle] = &[
     Toggle { key: "enabled", label: "Show borders", get: |s| s.enabled, set: |s, v| s.enabled = v },
@@ -118,6 +120,7 @@ pub const TOGGLES: &[Toggle] = &[
     Toggle { key: "aurora", label: "WinRust Aurora palette", get: |s| s.aurora, set: |s, v| s.aurora = v },
     Toggle { key: "replace_titlebars", label: "Replace title bars", get: |s| s.replace_titlebars, set: |s, v| s.replace_titlebars = v },
     Toggle { key: "style_titlebar", label: "Apply effect to title bars", get: |s| s.style_titlebar, set: |s, v| s.style_titlebar = v },
+    Toggle { key: "mica_titlebar", label: "Mica wallpaper title bars", get: |s| s.mica_titlebar, set: |s, v| s.mica_titlebar = v },
     Toggle { key: "dark_native", label: "Darken native title bars", get: |s| s.dark_native, set: |s, v| s.dark_native = v },
     Toggle { key: "mac_colored_buttons", label: "macOS button colours", get: |s| s.mac_colored_buttons, set: |s, v| s.mac_colored_buttons = v },
     Toggle { key: "mac_always_colored", label: "Always colour buttons", get: |s| s.mac_always_colored, set: |s, v| s.mac_always_colored = v },
@@ -261,6 +264,7 @@ impl Settings {
         cfg.border.strength = self.strength as f32 / 100.0;
         cfg.caption.enabled = self.replace_titlebars;
         cfg.caption.style_titlebar = self.style_titlebar;
+        cfg.caption.mica_titlebar = self.mica_titlebar;
         cfg.caption.dark_native = self.dark_native;
         cfg.caption.button_style = ButtonStyle::Windows;
         cfg.caption.button_layout = self.button_layout;

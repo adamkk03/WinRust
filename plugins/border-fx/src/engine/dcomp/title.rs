@@ -11,6 +11,7 @@ use super::bar_paint::{BAR_H, BAR_W, BarBgKey};
 use super::device::{Devices, SOLID_TEX};
 use super::text;
 use crate::geometry::Rect;
+use crate::mica::MicaBounds;
 use crate::theme::Colors;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_INTERPOLATION_MODE_LINEAR, ID2D1DeviceContext};
@@ -34,8 +35,10 @@ pub struct TitleSpec<'a> {
     pub focused: bool,
     pub colors: Colors,
     pub scale: f32,
-    /// Optional effect-styled background key; `None` reuses the 4x4 solid `colors.bg` tile.
+    /// Optional effect-styled / translucent Mica overlay key; `None` reuses the 4x4 solid `colors.bg` tile.
     pub bar_bg: Option<BarBgKey>,
+    /// True to show the shared world-locked blurred live/static wallpaper Mica surface behind `bg_vis`.
+    pub mica: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,6 +65,8 @@ fn fg_repaint_width(content_changed: bool, title_w: i32, natural_w: i32, drawn_w
 /// The GPU-composited title bar visual subtree owned by a `Host`.
 pub struct TitleVisual {
     root: IDCompositionVisual2,
+    mica_vis: IDCompositionVisual2,
+    mica_bounds: Option<MicaBounds>,
     bg_vis: IDCompositionVisual2,
     bg_kind: Option<BgKind>,
     fg_vis: IDCompositionVisual2,
@@ -77,10 +82,13 @@ impl TitleVisual {
     pub fn new(dev: &Devices) -> Option<TitleVisual> {
         let make = || -> windows::core::Result<TitleVisual> {
             let root = unsafe { dev.dcomp.CreateVisual() }?;
+            let mica_vis = unsafe { dev.dcomp.CreateVisual() }?;
             let bg_vis = unsafe { dev.dcomp.CreateVisual() }?;
             unsafe {
+                mica_vis.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
+                root.AddVisual(&mica_vis, false, None)?;
                 bg_vis.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
-                root.AddVisual(&bg_vis, false, None)?;
+                root.AddVisual(&bg_vis, true, &mica_vis)?;
             }
             let fg_vis = unsafe { dev.dcomp.CreateVisual() }?;
             let fg_surf = unsafe {
@@ -91,16 +99,8 @@ impl TitleVisual {
                 root.AddVisual(&fg_vis, true, &bg_vis)?;
             }
             Ok(TitleVisual {
-                root,
-                bg_vis,
-                bg_kind: None,
-                fg_vis,
-                fg_surf,
-                fg_cap: (0, 0),
-                painted: None,
-                natural_w: 1,
-                drawn_w: 0,
-                last_h: 0,
+                root, mica_vis, mica_bounds: None, bg_vis, bg_kind: None, fg_vis, fg_surf,
+                fg_cap: (0, 0), painted: None, natural_w: 1, drawn_w: 0, last_h: 0,
             })
         };
         make().ok()
@@ -112,28 +112,33 @@ impl TitleVisual {
 
     /// Zero-paint resize fast path: updates `root` offset/clip and `bg_vis` scale on the GPU. Returns `false` only if
     /// height changed or truncation/ellipsis state changed (so the caller falls back to full `update`).
-    pub fn fast_layout(&mut self, lx: f32, ly: f32, bar_w: i32, title_w: i32, h: i32) -> bool {
-        if self.painted.is_none() || h != self.last_h || bar_w <= 0 || h <= 0 {
-            return false;
-        }
-        if fg_repaint_width(false, title_w, self.natural_w, self.drawn_w).is_some() {
-            return false;
-        }
-        self.apply_geometry(lx, ly, bar_w, title_w, h);
+    pub fn fast_layout(&mut self, lx: f32, ly: f32, bar: Rect, title_w: i32) -> bool {
+        let (bar_w, h) = (bar.width(), bar.height());
+        if self.painted.is_none() || h != self.last_h || bar_w <= 0 || h <= 0 { return false; }
+        if fg_repaint_width(false, title_w, self.natural_w, self.drawn_w).is_some() { return false; }
+        self.apply_geometry(lx, ly, bar, title_w);
         true
     }
 
-    /// Full update: positions the bar, binds the shared solid background, and repaints `fg` only when content or
-    /// ellipsis truncation changed.
+    /// Full update: positions the bar, binds Mica + tint/solid background, and repaints `fg` only on content change.
     pub fn update(&mut self, dev: &mut Devices, lx: f32, ly: f32, spec: &TitleSpec) -> bool {
         let (bar_w, h) = (spec.bar.width(), spec.bar.height());
         if bar_w <= 0 || h <= 0 {
-            let empty = D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
-            let _ = unsafe { self.root.SetClip2(&empty) };
+            let _ = unsafe { self.root.SetClip2(&D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }) };
             return true;
         }
+        match if spec.mica { dev.mica() } else { None } {
+            Some((surf, b)) => if self.mica_bounds != Some(b) {
+                let _ = unsafe { self.mica_vis.SetContent(&surf) };
+                self.mica_bounds = Some(b);
+            },
+            None => if self.mica_bounds.is_some() {
+                let _ = unsafe { self.mica_vis.SetContent(None) };
+                self.mica_bounds = None;
+            },
+        }
         let want_bg = match spec.bar_bg {
-            Some(k) => BgKind::Styled(k),
+            Some(mut k) => { k.mica = self.mica_bounds.is_some(); BgKind::Styled(k) }
             None => BgKind::Solid(spec.colors.bg),
         };
         if self.bg_kind != Some(want_bg) {
@@ -142,12 +147,10 @@ impl TitleVisual {
                 BgKind::Solid(rgb) => dev.solid(0xFF00_0000 | rgb),
             };
             if let Some(tile) = surf {
-                if unsafe { self.bg_vis.SetContent(&tile) }.is_ok() {
-                    self.bg_kind = Some(want_bg);
-                }
+                if unsafe { self.bg_vis.SetContent(&tile) }.is_ok() { self.bg_kind = Some(want_bg); }
             }
         }
-        self.apply_geometry(lx, ly, bar_w, spec.title_w, h);
+        self.apply_geometry(lx, ly, spec.bar, spec.title_w);
 
         let fg_rgb = if spec.focused { spec.colors.text } else { spec.colors.dim };
         let want = Painted {
@@ -192,17 +195,14 @@ impl TitleVisual {
         true
     }
 
-    fn apply_geometry(&self, lx: f32, ly: f32, bar_w: i32, title_w: i32, h: i32) {
+    fn apply_geometry(&self, lx: f32, ly: f32, bar: Rect, title_w: i32) {
+        let (bar_w, h) = (bar.width(), bar.height());
         let bar_clip = D2D_RECT_F { left: 0.0, top: 0.0, right: bar_w as f32, bottom: h as f32 };
         let fg_clip = D2D_RECT_F { left: 0.0, top: 0.0, right: title_w.max(0).min(self.drawn_w.max(title_w)) as f32, bottom: h as f32 };
         let (scale_mat, bg_clip) = match self.bg_kind {
             Some(BgKind::Styled(_)) => {
-                let sx = bar_w as f32 / BAR_W as f32;
-                let sy = h as f32 / BAR_H as f32;
-                (
-                    Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: -sx, M32: 0.0 },
-                    D2D_RECT_F { left: 1.0, top: 0.0, right: (BAR_W + 1) as f32, bottom: BAR_H as f32 },
-                )
+                let (sx, sy) = (bar_w as f32 / BAR_W as f32, h as f32 / BAR_H as f32);
+                (Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: -sx, M32: 0.0 }, D2D_RECT_F { left: 1.0, top: 0.0, right: (BAR_W + 1) as f32, bottom: BAR_H as f32 })
             }
             _ => (
                 Matrix3x2 { M11: bar_w as f32 / SOLID_TEX as f32, M12: 0.0, M21: 0.0, M22: h as f32 / SOLID_TEX as f32, M31: 0.0, M32: 0.0 },
@@ -210,12 +210,18 @@ impl TitleVisual {
             ),
         };
         unsafe {
-            let _ = self.root.SetOffsetX2(lx);
-            let _ = self.root.SetOffsetY2(ly);
-            let _ = self.root.SetClip2(&bar_clip);
-            let _ = self.bg_vis.SetTransform2(&scale_mat);
-            let _ = self.bg_vis.SetClip2(&bg_clip);
-            let _ = self.fg_vis.SetClip2(&fg_clip);
+            let _ = (self.root.SetOffsetX2(lx), self.root.SetOffsetY2(ly), self.root.SetClip2(&bar_clip));
+            if let Some(b) = self.mica_bounds {
+                let m = Matrix3x2 {
+                    M11: b.vw as f32 / b.mw as f32, M12: 0.0, M21: 0.0, M22: b.vh as f32 / b.mh as f32,
+                    M31: (b.vx - bar.left) as f32, M32: (b.vy - bar.top) as f32,
+                };
+                let mc = D2D_RECT_F { left: 0.0, top: 0.0, right: b.mw as f32, bottom: b.mh as f32 };
+                let _ = (self.mica_vis.SetTransform2(&m), self.mica_vis.SetClip2(&mc));
+            } else {
+                let _ = self.mica_vis.SetClip2(&D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 });
+            }
+            let _ = (self.bg_vis.SetTransform2(&scale_mat), self.bg_vis.SetClip2(&bg_clip), self.fg_vis.SetClip2(&fg_clip));
         }
     }
 
@@ -318,9 +324,10 @@ mod tests {
             colors: crate::theme::current(),
             scale: 1.25,
             bar_bg: None,
+            mica: false,
         };
         assert!(tv.update(&mut dev, 2.0, 2.0, &spec));
-        assert!(tv.fast_layout(2.0, 2.0, 700, 520, 32));
+        assert!(tv.fast_layout(2.0, 2.0, Rect { left: 10, top: 10, right: 710, bottom: 42 }, 520));
         assert!(dev.commit());
         drop(host);
     }

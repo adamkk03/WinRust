@@ -163,6 +163,8 @@ pub struct Caption {
     pub enabled: bool,
     /// Extend the active border effect (Aurora, Gradient, Glow, Glass, Pulse, Rainbow) onto replaced title bars.
     pub style_titlebar: bool,
+    /// Sample and blur the desktop (or live) wallpaper behind replaced title bars for opaque Windows 11–style Mica.
+    pub mica_titlebar: bool,
     /// Switch standard title bars to Windows' dark mode underneath (what shows while a window is dragged).
     pub dark_native: bool,
     /// Windows-11 glyph buttons or macOS traffic-light dots.
@@ -183,9 +185,9 @@ impl Default for Caption {
     fn default() -> Self {
         let button_layout = ButtonLayout::default();
         Caption {
-            enabled: true, style_titlebar: true, dark_native: true, button_style: ButtonStyle::Windows, button_layout,
-            button_metrics: button_layout.preset(), mac_color: MacColor::Always,
-            mac_colored_buttons: false, mac_always_colored: false,
+            enabled: true, style_titlebar: true, mica_titlebar: true, dark_native: true,
+            button_style: ButtonStyle::Windows, button_layout, button_metrics: button_layout.preset(),
+            mac_color: MacColor::Always, mac_colored_buttons: false, mac_always_colored: false,
         }
     }
 }

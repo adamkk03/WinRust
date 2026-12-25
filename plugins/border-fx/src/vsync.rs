@@ -19,6 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_VSYNC: u32 = WM_APP + 0x42;
+pub const WM_MICA_READY: u32 = WM_APP + 0x43;
 const SAMPLE_TIMER_ID: usize = 7;
 const ANIM_TIMER_ID: usize = 8;
 
@@ -49,6 +50,10 @@ fn class() -> *const u16 {
 extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_VSYNC {
         crate::hook::with_tracker(|t| t.tick_drag());
+        return 0;
+    }
+    if msg == WM_MICA_READY {
+        crate::hook::with_tracker(|t| t.tick_mica());
         return 0;
     }
     if msg == WM_TIMER && wparam == SAMPLE_TIMER_ID {
@@ -82,6 +87,10 @@ impl VsyncPacer {
             thread::spawn(move || worker(s, target))
         });
         VsyncPacer { hwnd, shared, thread }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
     }
 
     /// Wakes the `DwmFlush` loop for an active drag/resize.

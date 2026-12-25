@@ -23,6 +23,7 @@ mod hook;
 mod inject;
 mod layer;
 mod look;
+mod mica;
 mod native;
 mod overlay;
 mod paint;

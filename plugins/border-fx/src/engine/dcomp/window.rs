@@ -178,6 +178,7 @@ impl Host {
                     (true, look.halo, look.total_edge(), look.outer_radius, look.inner_radius);
                 on_top = input.caption.button_layout == ButtonLayout::Native;
                 self.center_top = input.caption.button_layout == ButtonLayout::Centered
+                    && !input.caption.mica_titlebar
                     && look.effect == crate::config::Effect::Solid
                     && (look.argb & 0x00FF_FFFF) == (input.colors.bg & 0x00FF_FFFF);
                 if !self.ring.update(dev, w, h, look) { ok = false; }
@@ -212,8 +213,9 @@ impl Host {
                     }
                 }
                 if let Some(t) = self.title.as_mut() {
-                    let bar_bg = title_look.and_then(|l| BarBgKey::from_look(&l, input.colors.bg, input.focused, input.colors.dark));
-                    let spec = TitleSpec { bar: g.bar, title_w: g.title().width(), text: input.title, icon: input.icon, focused: input.focused, colors: input.colors, scale: input.scale, bar_bg };
+                    let mica = input.caption.mica_titlebar && dev.mica().is_some();
+                    let bar_bg = BarBgKey::from_look(title_look.as_ref(), input.colors.bg, input.focused, input.colors.dark, mica);
+                    let spec = TitleSpec { bar: g.bar, title_w: g.title().width(), text: input.title, icon: input.icon, focused: input.focused, colors: input.colors, scale: input.scale, bar_bg, mica };
                     if !t.update(dev, (g.bar.left - r.left) as f32, (g.bar.top - r.top) as f32, &spec) { ok = false; }
                 } else { ok = false; }
                 if let Some(b) = self.buttons.as_mut() {
@@ -248,7 +250,7 @@ impl Host {
             let (Some(t), Some(b)) = (self.title.as_mut(), self.buttons.as_mut()) else { return false };
             let lx = (g.bar.left - r.left) as f32;
             let ly = (g.bar.top - r.top) as f32;
-            if !t.fast_layout(lx, ly, g.bar.width(), g.title().width(), g.bar.height()) {
+            if !t.fast_layout(lx, ly, g.bar, g.title().width()) {
                 return false;
             }
             if !b.fast_move(r.left, r.top, g) {

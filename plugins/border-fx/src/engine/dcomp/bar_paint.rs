@@ -29,20 +29,24 @@ pub struct BarBgKey {
     pub strength_q: u16,
     pub focused: bool,
     pub dark: bool,
+    pub mica: bool,
 }
 
 impl BarBgKey {
-    /// Returns `Some(key)` when `look` should paint an effect-styled title bar, or `None` to reuse the 4x4 solid `bg`.
-    pub fn from_look(look: &Look, bg: u32, focused: bool, dark: bool) -> Option<BarBgKey> {
+    /// Returns `Some(key)` when `look` or `mica` needs a styled/translucent bar overlay, else `None` (solid 4x4 `bg`).
+    pub fn from_look(look: Option<&Look>, bg: u32, focused: bool, dark: bool, mica: bool) -> Option<BarBgKey> {
+        let Some(look) = look else {
+            return mica.then_some(BarBgKey { bg, left: bg, right: bg, effect: 0, strength_q: 80, focused, dark, mica: true });
+        };
         let (left, right) = (look.corners[0] & 0xFF_FFFF, look.corners[1] & 0xFF_FFFF);
-        if look.effect == Effect::Solid && left == bg && right == bg {
+        if !mica && look.effect == Effect::Solid && left == bg && right == bg {
             return None;
         }
         let effect = match look.effect {
             Effect::Solid => 0, Effect::Gradient => 1, Effect::Glow => 2, Effect::Shadow => 3,
             Effect::Glass => 4, Effect::Pulse => 5, Effect::Rainbow => 6,
         };
-        Some(BarBgKey { bg, left, right, effect, strength_q: (look.strength * 100.0).round() as u16, focused, dark })
+        Some(BarBgKey { bg, left, right, effect, strength_q: (look.strength * 100.0).round() as u16, focused, dark, mica })
     }
 }
 
@@ -95,25 +99,41 @@ fn paint(dc: &ID2D1DeviceContext, ox: f32, oy: f32, w: f32, h: f32, k: BarBgKey)
     let c0 = theme::mix(k.bg, k.left, tint);
     let c1 = theme::mix(k.bg, k.right, tint);
 
-    unsafe { dc.SetDpi(96.0, 96.0) };
+    // When Mica wallpaper sits underneath, keep this layer translucent so the blurred live wallpaper shines through!
+    let base_a = if !k.mica {
+        1.0
+    } else {
+        match k.effect {
+            4 => if k.focused { 0.36 } else { 0.58 },        // Liquid Glass: vivid frosted wallpaper
+            1 | 6 => if k.focused { 0.56 } else { 0.74 },    // Gradient / Aurora / Rainbow
+            2 | 5 => if k.focused { 0.58 } else { 0.76 },    // Glow / Pulse
+            _ => if k.focused { 0.66 } else { 0.82 },        // Classic Win11 Mica frost
+        }
+    };
+
+    unsafe {
+        dc.SetDpi(96.0, 96.0);
+        dc.Clear(Some(&col(0, 0.0)));
+    }
 
     // 1. Horizontal base gradient (clamp-padded at x=1..129 so bilinear GPU stretching never bleeds at the edges).
     let horiz = lin_brush(
         dc,
         (ox + 1.0, oy),
         (ox + 1.0 + BAR_W as f32, oy),
-        &[D2D1_GRADIENT_STOP { position: 0.0, color: col(c0, 1.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: col(c1, 1.0) }],
+        &[D2D1_GRADIENT_STOP { position: 0.0, color: col(c0, base_a) }, D2D1_GRADIENT_STOP { position: 1.0, color: col(c1, base_a) }],
     )?;
     unsafe { dc.FillRectangle(&rect, &horiz) };
 
     // 2. Vertical depth / effect finish so the top bar merges naturally with the border above & client area below.
     let sheen = if k.dark { 0xFFFFFF } else { 0x000000 };
+    let settle_mul = if k.mica { 0.35 } else { 1.0 };
     match k.effect {
         2 | 5 => {
             // Glow / Pulse: bright near top border, gently settling into base `bg` toward the menu/client area.
             let fade = lin_brush(
                 dc, (ox, oy), (ox, oy + h),
-                &[D2D1_GRADIENT_STOP { position: 0.0, color: col(k.bg, 0.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: col(k.bg, 0.68) }],
+                &[D2D1_GRADIENT_STOP { position: 0.0, color: col(k.bg, 0.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: col(k.bg, 0.68 * settle_mul) }],
             )?;
             unsafe { dc.FillRectangle(&rect, &fade) };
         }
@@ -122,10 +142,10 @@ fn paint(dc: &ID2D1DeviceContext, ox: f32, oy: f32, w: f32, h: f32, k: BarBgKey)
             let glass = lin_brush(
                 dc, (ox, oy), (ox, oy + h),
                 &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: col(sheen, 0.16 * st) },
-                    D2D1_GRADIENT_STOP { position: 0.48, color: col(sheen, 0.05 * st) },
+                    D2D1_GRADIENT_STOP { position: 0.0, color: col(sheen, 0.20 * st) },
+                    D2D1_GRADIENT_STOP { position: 0.48, color: col(sheen, 0.06 * st) },
                     D2D1_GRADIENT_STOP { position: 0.52, color: col(0x000000, 0.06 * st) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: col(k.bg, 0.35) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: col(k.bg, 0.28 * settle_mul) },
                 ],
             )?;
             unsafe { dc.FillRectangle(&rect, &glass) };
@@ -134,7 +154,7 @@ fn paint(dc: &ID2D1DeviceContext, ox: f32, oy: f32, w: f32, h: f32, k: BarBgKey)
             // Shadow: calm architectural top sheen + subtle bottom lift.
             let lift = lin_brush(
                 dc, (ox, oy), (ox, oy + h),
-                &[D2D1_GRADIENT_STOP { position: 0.0, color: col(sheen, 0.06) }, D2D1_GRADIENT_STOP { position: 1.0, color: col(0x000000, 0.08) }],
+                &[D2D1_GRADIENT_STOP { position: 0.0, color: col(sheen, 0.07) }, D2D1_GRADIENT_STOP { position: 1.0, color: col(0x000000, 0.08) }],
             )?;
             unsafe { dc.FillRectangle(&rect, &lift) };
         }
@@ -143,9 +163,9 @@ fn paint(dc: &ID2D1DeviceContext, ox: f32, oy: f32, w: f32, h: f32, k: BarBgKey)
             let settle = lin_brush(
                 dc, (ox, oy), (ox, oy + h),
                 &[
-                    D2D1_GRADIENT_STOP { position: 0.0, color: col(sheen, 0.06 * st) },
+                    D2D1_GRADIENT_STOP { position: 0.0, color: col(sheen, 0.07 * st) },
                     D2D1_GRADIENT_STOP { position: 0.35, color: col(k.bg, 0.0) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: col(k.bg, 0.42) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: col(k.bg, 0.42 * settle_mul) },
                 ],
             )?;
             unsafe { dc.FillRectangle(&rect, &settle) };

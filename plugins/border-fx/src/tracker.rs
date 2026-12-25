@@ -9,8 +9,9 @@ use crate::capgeo::{self, Geo};
 use crate::config::Config;
 use crate::engine::{self, DecorEngine, DecorInput};
 use crate::geometry::Rect;
+use crate::mica::MicaWorker;
 use crate::sampler::{self, SampleCache};
-use crate::vsync::VsyncPacer;
+use crate::vsync::{VsyncPacer, WM_MICA_READY};
 use crate::{chrome, geometry, native, rule, theme, winfacts};
 use std::collections::HashMap;
 use windows_sys::Win32::Foundation::HWND;
@@ -45,6 +46,7 @@ pub struct Tracker {
     samples: SampleCache,
     dragging: Option<HWND>,
     vsync: VsyncPacer,
+    mica: MicaWorker,
     anim_phase: f32,
     #[cfg(feature = "inject")]
     inject: crate::inject::Manager,
@@ -55,11 +57,13 @@ impl Tracker {
         let foreground = unsafe { GetForegroundWindow() } as isize;
         let win11 = winrust_common::win11();
         let vsync = VsyncPacer::new();
+        let mica = MicaWorker::new(vsync.hwnd(), WM_MICA_READY);
         vsync.set_anim(cfg.enabled && cfg.border.effect.animated());
+        mica.set_active(cfg.enabled && cfg.caption.enabled && cfg.caption.mica_titlebar && !win11, true);
         Tracker {
             cfg, win11, engine: engine::pick(win11), foreground,
             facts: HashMap::new(), infos: HashMap::new(), samples: SampleCache::default(),
-            dragging: None, vsync, anim_phase: 0.0,
+            dragging: None, vsync, mica, anim_phase: 0.0,
             #[cfg(feature = "inject")]
             inject: crate::inject::Manager::new(),
         }
@@ -70,9 +74,19 @@ impl Tracker {
         self.samples.clear_all();
         if !self.cfg.vsync_pacer { (self.dragging, ()) = (None, self.vsync.stop()); }
         self.vsync.set_anim(self.cfg.enabled && self.cfg.border.effect.animated());
+        self.mica.set_active(self.cfg.enabled && self.cfg.caption.enabled && self.cfg.caption.mica_titlebar && !self.win11, true);
         #[cfg(feature = "inject")]
         self.inject.reconcile(|exe| self.cfg.should_inject(exe));
         self.update_all();
+    }
+
+    /// Uploads a freshly blurred live/static wallpaper frame to the shared GPU Mica surface (all windows update at once).
+    pub fn tick_mica(&mut self) {
+        if let Some(frame) = self.mica.take_latest() {
+            if self.engine.update_mica(&frame) {
+                self.update_all();
+            }
+        }
     }
 
     /// Advances `Pulse` / `Rainbow` animation (~30 fps) on the focused window only; timer stops completely when static.

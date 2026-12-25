@@ -90,4 +90,10 @@ impl DecorEngine for DCompEngine {
             h.stack_above(hwnd);
         }
     }
+
+    fn update_mica(&mut self, frame: &crate::mica::MicaFrame) -> bool {
+        let rebound = self.dev.upload_mica(frame);
+        self.dev.commit();
+        rebound
+    }
 }

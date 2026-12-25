@@ -80,6 +80,11 @@ pub trait DecorEngine {
     fn forget(&mut self, hwnd: HWND);
     /// Re-stacks one window's decor right above it (the z-order changed).
     fn restack(&mut self, hwnd: HWND);
+    /// Uploads a new blurred live/static wallpaper frame into the shared GPU Mica surface. Returns `true` if existing
+    /// windows need a full `apply` to bind the new surface handle/bounds.
+    fn update_mica(&mut self, _frame: &crate::mica::MicaFrame) -> bool {
+        false
+    }
 }
 
 /// Picks the engine for this OS. The DirectComposition engine is the Windows 10 goal (a GPU-composed border that
