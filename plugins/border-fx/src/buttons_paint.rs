@@ -75,40 +75,49 @@ pub fn paint(dc: HDC, px: &mut [u32], w: i32, h: i32, s: &State) -> bool {
     true
 }
 
-/// Pure pill metrics `(inset_x, inset_y, radius)` for button height `h`, respecting `ButtonLayout` and never
-/// squishing short maximized title bars (`h <= 32 * scale` or `s.zoomed`).
-pub(crate) fn pill_metrics(s: &State, h: f32) -> (f32, f32, f32) {
-    use crate::config::ButtonLayout;
-    let sc = |v: f32| v * s.scale;
-    let short = s.zoomed || h <= sc(32.0);
-    let (ix, iy, rad) = match s.layout {
-        ButtonLayout::Classic | ButtonLayout::Centered => {
-            (sc(4.0).max(2.0), if short { sc(2.0).max(1.0) } else { sc(4.0).max(2.0) }, sc(5.0))
-        }
-        ButtonLayout::Flush => (sc(2.0).max(1.0), sc(2.0).max(1.0), sc(5.0)),
-        ButtonLayout::Compact => (
-            sc(4.0).max(2.0),
-            if short { sc(2.5).max(1.5) } else { (h * 0.16).max(sc(5.0)) },
-            sc(6.0),
-        ),
-    };
-    // Cap radius at 38% of pill height so pills stay sleek rounded rectangles and never collapse into flat ovals.
-    let pill_h = (h - 2.0 * iy).max(4.0);
-    (ix, iy, rad.min(pill_h * 0.38))
+/// Subtle resting pill fill (ARGB) for the cooked-up `Centered` design when a button is not hovered or coloured.
+pub(crate) fn centered_rest_fill(s: &State) -> Option<u32> {
+    if s.layout != crate::config::ButtonLayout::Centered {
+        return None;
+    }
+    let a: u32 = if s.focused { 0x12 } else { 0x0B };
+    let rgb = if s.colors.dark { 0xFF_FFFF } else { 0x00_0000 };
+    Some((a << 24) | rgb)
+}
+
+/// Crisp 1 px inner specular rim (ARGB) for the `Centered` preset (on resting pills and active coloured/hovered pills).
+pub(crate) fn centered_rim(s: &State, i: usize, has_fill: bool) -> Option<u32> {
+    if s.layout != crate::config::ButtonLayout::Centered || s.disabled[i] {
+        return None;
+    }
+    let hot = s.hot == Some(i);
+    let bright = (s.mac_colored && (s.mac_always || hot)) || (!s.mac_colored && i == 2 && hot);
+    let a: u32 = if bright { 0x36 } else if has_fill { 0x22 } else if s.focused { 0x1A } else { 0x10 };
+    let rgb = if bright || s.colors.dark { 0xFF_FFFF } else { 0x00_0000 };
+    Some((a << 24) | rgb)
+}
+
+/// Glyph font size in physical px: slightly sleeker in `Centered` so glyphs breathe inside compact squircle pills.
+pub(crate) fn glyph_px(s: &State) -> f32 {
+    let base = if s.layout == crate::config::ButtonLayout::Centered { 9.0 } else { 10.0 };
+    base * s.scale
 }
 
 /// Windows 11 style: a glyph, with a rounded hover/press fill (red on close). Draws the fills, then the glyphs.
 fn paint_windows(dc: HDC, w: i32, h: i32, s: &State) -> bool {
     let c = s.colors;
-    let sc = |v: f32| v * s.scale;
-    let (inset_x, inset_y, rad) = pill_metrics(s, h as f32);
+    let bl = crate::btngeo::compute(s.geo.slots, w as f32, h as f32, s.scale, s.zoomed, s.layout, s.metrics);
     let drawn = paint::draw(dc as _, w, h, |cv| {
         cv.clear(0xFF00_0000 | c.bg);
-        for (i, slot) in s.slots().enumerate() {
-            let Some((x0, x1)) = slot else { continue };
+        for (i, slot) in bl.rects.iter().enumerate() {
+            let Some(br) = *slot else { continue };
+            let pill = Box2 { l: br.l, t: br.t, r: br.r, b: br.b };
             if let Some(f) = button_fill(s, i) {
-                let pill = Box2 { l: x0 as f32 + inset_x, t: inset_y, r: x1 as f32 - inset_x, b: h as f32 - inset_y };
-                cv.fill_round(pill, rad, 0xFF00_0000 | f)?;
+                cv.fill_round(pill, br.radius, 0xFF00_0000 | f)?;
+            } else if !s.disabled[i] {
+                if let Some(rest) = centered_rest_fill(s) {
+                    cv.fill_round(pill, br.radius, rest)?;
+                }
             }
         }
         Some(())
@@ -116,12 +125,13 @@ fn paint_windows(dc: HDC, w: i32, h: i32, s: &State) -> bool {
     if !drawn {
         return false;
     }
-    for (i, slot) in s.slots().enumerate() {
-        let Some((x0, x1)) = slot else { continue };
+    let px = glyph_px(s).round() as i32;
+    for (i, slot) in bl.rects.iter().enumerate() {
+        let Some(br) = *slot else { continue };
         let glyph = [MINIMIZE, if s.zoomed { RESTORE } else { MAXIMIZE }, CLOSE][i];
         let color = glyph_color(s, i);
-        let r = RECT { left: x0, top: 0, right: x1, bottom: h };
-        text(dc, glyph, r, GLYPH_FACE, sc(10.0).round() as i32, color, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        let r = RECT { left: br.l.round() as i32, top: br.t.round() as i32, right: br.r.round() as i32, bottom: br.b.round() as i32 };
+        text(dc, glyph, r, GLYPH_FACE, px, color, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     true
 }

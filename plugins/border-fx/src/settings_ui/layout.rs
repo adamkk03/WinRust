@@ -27,14 +27,15 @@ impl BoxI {
     }
 }
 
+/// Which numeric stepper row was hovered or clicked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StepperId { BorderWidth, BorderRadius, BtnWidth, BtnHeight, BtnSpacing, BtnRadius }
+
 /// What the user hovered or clicked.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Hit {
     Toggle(usize),
-    WidthMinus,
-    WidthPlus,
-    RadiusMinus,
-    RadiusPlus,
+    Step(StepperId, i32),
     ActiveColor(u32),
     InactiveColor(u32),
     ButtonLayout(ButtonLayout),
@@ -75,7 +76,7 @@ pub struct CardBox {
 
 pub enum ItemKind {
     Toggle { idx: usize, switch: BoxI },
-    Stepper { label: &'static str, value: u32, unit: &'static str, minus: BoxI, plus: BoxI, is_width: bool },
+    Stepper { id: StepperId, label: &'static str, value: u32, unit: &'static str, zero_auto: bool, minus: BoxI, plus: BoxI },
     Swatches { label: &'static str, selected: u32, swatches: Vec<(BoxI, u32)>, is_active: bool },
     Segments { label: &'static str, selected: ButtonLayout, pills: Vec<(BoxI, ButtonLayout)> },
     #[cfg(feature = "inject")]
@@ -158,10 +159,10 @@ pub fn build(w: i32, scale: f32, s: &Settings, live: &LiveInfo) -> Layout {
         y += row_h;
     }
     let (wm, wp) = mk_stepper(y);
-    items.push(Item { rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h }, kind: ItemKind::Stepper { label: "Border width", value: s.width, unit: "px", minus: wm, plus: wp, is_width: true }, dim: !s.enabled });
+    items.push(Item { rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h }, kind: ItemKind::Stepper { id: StepperId::BorderWidth, label: "Border width", value: s.width, unit: "px", zero_auto: false, minus: wm, plus: wp }, dim: !s.enabled });
     y += row_h;
     let (rm, rp) = mk_stepper(y);
-    items.push(Item { rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h }, kind: ItemKind::Stepper { label: "Corner rounding", value: s.radius, unit: "px", minus: rm, plus: rp, is_width: false }, dim: !s.enabled });
+    items.push(Item { rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h }, kind: ItemKind::Stepper { id: StepperId::BorderRadius, label: "Corner rounding", value: s.radius, unit: "px", zero_auto: false, minus: rm, plus: rp }, dim: !s.enabled });
     y += row_h;
     items.push(Item { rect: BoxI { l: card_l, t: y, r: card_r, b: y + swatch_row_h }, kind: ItemKind::Swatches { label: "Active colour", selected: s.active_color, swatches: mk_swatches(y, &ACTIVE_SWATCHES), is_active: true }, dim: !s.enabled || s.follow_style });
     y += swatch_row_h;
@@ -180,23 +181,27 @@ pub fn build(w: i32, scale: f32, s: &Settings, live: &LiveInfo) -> Layout {
         items.push(Item { rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h }, kind: ItemKind::Toggle { idx, switch: mk_switch(y) }, dim });
         y += row_h;
     }
-    let pill_h = sc(24.0);
-    let pill_gap = sc(5.0);
-    let pill_w = sc(62.0);
-    let total_pw = ButtonLayout::ALL.len() as i32 * pill_w + (ButtonLayout::ALL.len() as i32 - 1) * pill_gap;
-    let mut px = item_r - total_pw;
+    let (pill_h, pill_gap, pill_w) = (sc(24.0), sc(5.0), sc(62.0));
+    let mut px = item_r - (ButtonLayout::ALL.len() as i32 * pill_w + (ButtonLayout::ALL.len() as i32 - 1) * pill_gap);
     let pt = y + (row_h - pill_h) / 2;
     let pills = ButtonLayout::ALL.iter().map(|&bl| {
         let b = BoxI { l: px, t: pt, r: px + pill_w, b: pt + pill_h };
         px += pill_w + pill_gap;
         (b, bl)
     }).collect();
-    items.push(Item {
-        rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h },
-        kind: ItemKind::Segments { label: "Buttons", selected: s.button_layout, pills },
-        dim: !s.enabled || !s.replace_titlebars,
-    });
+    let btn_dim = !s.enabled || !s.replace_titlebars;
+    items.push(Item { rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h }, kind: ItemKind::Segments { label: "Buttons", selected: s.button_layout, pills }, dim: btn_dim });
     y += row_h;
+    for (id, label, value, zero_auto) in [
+        (StepperId::BtnWidth, "Button width", s.btn.width, true),
+        (StepperId::BtnHeight, "Button height", s.btn.height, true),
+        (StepperId::BtnSpacing, "Button spacing", s.btn.spacing, false),
+        (StepperId::BtnRadius, "Button corners", s.btn.radius, false),
+    ] {
+        let (m, p) = mk_stepper(y);
+        items.push(Item { rect: BoxI { l: card_l, t: y, r: card_r, b: y + row_h }, kind: ItemKind::Stepper { id, label, value, unit: "px", zero_auto, minus: m, plus: p }, dim: btn_dim });
+        y += row_h;
+    }
     cards.push(CardBox { title: "TITLE BARS & BUTTONS", badge: None, badge_ok: false, header_y: c2_hdr, rect: BoxI { l: card_l, t: c2_top, r: card_r, b: y } });
     y += card_gap;
 
@@ -252,26 +257,14 @@ pub fn build(w: i32, scale: f32, s: &Settings, live: &LiveInfo) -> Layout {
 
 /// Hit-tests `(x, y)` in document coordinates (caller adds `scroll` to client `y`).
 pub fn hit(l: &Layout, x: i32, y: i32) -> Option<Hit> {
-    if l.open_btn.contains(x, y) {
-        return Some(Hit::OpenFile);
-    }
-    if l.reset_btn.contains(x, y) {
-        return Some(Hit::Reset);
-    }
+    if l.open_btn.contains(x, y) { return Some(Hit::OpenFile); }
+    if l.reset_btn.contains(x, y) { return Some(Hit::Reset); }
     for item in &l.items {
-        if !item.rect.contains(x, y) {
-            continue;
-        }
+        if !item.rect.contains(x, y) { continue; }
         return match &item.kind {
             ItemKind::Toggle { idx, .. } => Some(Hit::Toggle(*idx)),
-            ItemKind::Stepper { minus, plus, is_width, .. } => {
-                if minus.contains(x, y) {
-                    Some(if *is_width { Hit::WidthMinus } else { Hit::RadiusMinus })
-                } else if plus.contains(x, y) {
-                    Some(if *is_width { Hit::WidthPlus } else { Hit::RadiusPlus })
-                } else {
-                    None
-                }
+            ItemKind::Stepper { id, minus, plus, .. } => {
+                if minus.contains(x, y) { Some(Hit::Step(*id, -1)) } else if plus.contains(x, y) { Some(Hit::Step(*id, 1)) } else { None }
             }
             ItemKind::Swatches { swatches, is_active, .. } => swatches
                 .iter()
@@ -300,10 +293,10 @@ mod tests {
         assert_eq!(hit(&l, l.open_btn.l + 10, l.open_btn.t + 10), Some(Hit::OpenFile));
         assert_eq!(hit(&l, l.reset_btn.l + 10, l.reset_btn.t + 10), Some(Hit::Reset));
 
-        let width_item = l.items.iter().find(|i| matches!(i.kind, ItemKind::Stepper { is_width: true, .. })).unwrap();
+        let width_item = l.items.iter().find(|i| matches!(i.kind, ItemKind::Stepper { id: StepperId::BorderWidth, .. })).unwrap();
         if let ItemKind::Stepper { minus, plus, .. } = width_item.kind {
-            assert_eq!(hit(&l, minus.l + 5, minus.t + 5), Some(Hit::WidthMinus));
-            assert_eq!(hit(&l, plus.l + 5, plus.t + 5), Some(Hit::WidthPlus));
+            assert_eq!(hit(&l, minus.l + 5, minus.t + 5), Some(Hit::Step(StepperId::BorderWidth, -1)));
+            assert_eq!(hit(&l, plus.l + 5, plus.t + 5), Some(Hit::Step(StepperId::BorderWidth, 1)));
         }
 
         let active_item = l.items.iter().find(|i| matches!(i.kind, ItemKind::Swatches { is_active: true, .. })).unwrap();

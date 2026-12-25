@@ -32,9 +32,11 @@ pub(crate) struct State {
     pub(crate) disabled: [bool; 3],
     pub(crate) style: crate::config::ButtonStyle,
     pub(crate) layout: crate::config::ButtonLayout,
+    pub(crate) metrics: crate::config::ButtonMetrics,
     pub(crate) mac_color: crate::config::MacColor,
     pub(crate) mac_colored: bool,
     pub(crate) mac_always: bool,
+    pub(crate) catcher_dx: i32,
     pub(crate) hot: Option<usize>,
     pub(crate) pressed: bool,
     pub(crate) tracking: bool,
@@ -76,7 +78,7 @@ impl Buttons {
         disabled: [bool; 3],
         cap: crate::config::Caption,
     ) {
-        let (s, changed) = sync_state(self.layer.hwnd, owner, geo, focused, colors, scale, zoomed, disabled, cap);
+        let (s, changed) = sync_state(self.layer.hwnd, owner, geo, focused, colors, scale, zoomed, disabled, cap, 0);
         if changed {
             push(&mut self.layer, &s);
         } else {
@@ -109,28 +111,16 @@ pub(crate) fn sync_state(
     zoomed: bool,
     disabled: [bool; 3],
     cap: crate::config::Caption,
+    catcher_dx: i32,
 ) -> (State, bool) {
     let key = hwnd as isize;
-    let (style, layout, mac_color, mac_colored, mac_always) =
-        (cap.button_style, cap.button_layout, cap.mac_color, cap.mac_colored_buttons, cap.mac_always_colored);
+    let (style, layout, metrics, mac_color, mac_colored, mac_always) =
+        (cap.button_style, cap.button_layout, cap.button_metrics, cap.mac_color, cap.mac_colored_buttons, cap.mac_always_colored);
     STATES.with_borrow_mut(|m| {
         let old = m.get(&key).copied();
         let mut s = old.unwrap_or(State {
-            owner,
-            geo,
-            focused,
-            colors,
-            scale,
-            zoomed,
-            disabled,
-            style,
-            layout,
-            mac_color,
-            mac_colored,
-            mac_always,
-            hot: None,
-            pressed: false,
-            tracking: false,
+            owner, geo, focused, colors, scale, zoomed, disabled, style, layout, metrics,
+            mac_color, mac_colored, mac_always, catcher_dx, hot: None, pressed: false, tracking: false,
         });
         let looks_same = old.is_some_and(|o| {
             o.geo.buttons.width() == geo.buttons.width()
@@ -141,12 +131,13 @@ pub(crate) fn sync_state(
                 && o.disabled == disabled
                 && o.style == style
                 && o.layout == layout
+                && o.metrics == metrics
                 && o.mac_color == mac_color
                 && o.mac_colored == mac_colored
                 && o.mac_always == mac_always
         });
-        (s.owner, s.geo, s.focused, s.colors, s.scale, s.zoomed, s.disabled, s.style, s.layout, s.mac_color, s.mac_colored, s.mac_always) =
-            (owner, geo, focused, colors, scale, zoomed, disabled, style, layout, mac_color, mac_colored, mac_always);
+        (s.owner, s.geo, s.focused, s.colors, s.scale, s.zoomed, s.disabled, s.style, s.layout, s.metrics, s.mac_color, s.mac_colored, s.mac_always, s.catcher_dx) =
+            (owner, geo, focused, colors, scale, zoomed, disabled, style, layout, metrics, mac_color, mac_colored, mac_always, catcher_dx);
         m.insert(key, s);
         (s, !looks_same)
     })
@@ -179,6 +170,16 @@ fn repaint(hwnd: HWND, s: &State) {
 impl State {
     pub(crate) fn slots(&self) -> impl Iterator<Item = Option<(i32, i32)>> + '_ {
         self.geo.slots.iter().copied()
+    }
+
+    pub(crate) fn btn_layout(&self) -> crate::btngeo::BtnLayout {
+        let (w, h) = (self.geo.buttons.width() as f32, self.geo.buttons.height() as f32);
+        crate::btngeo::compute(self.geo.slots, w, h, self.scale, self.zoomed, self.layout, self.metrics)
+    }
+
+    pub(crate) fn hit(&self, catcher_x: i32, y: i32) -> Option<usize> {
+        let bl = self.btn_layout();
+        crate::btngeo::hit_at(&bl, self.layout, self.zoomed, self.geo.buttons.height() as f32, self.scale, catcher_x + self.catcher_dx, y)
     }
 }
 
@@ -221,7 +222,7 @@ pub(crate) fn handle_msg(
                     unsafe { TrackMouseEvent(&mut t) };
                     s.tracking = true;
                 }
-                let hot = if y >= 0 && y < s.geo.buttons.height() { s.geo.slot_at(x) } else { None };
+                let hot = s.hit(x, y);
                 let changed = hot != s.hot;
                 s.hot = hot;
                 changed
@@ -247,7 +248,7 @@ pub(crate) fn handle_msg(
         WM_LBUTTONDOWN => {
             unsafe { SetCapture(hwnd) };
             if let Some(s) = edit(&mut |s| {
-                s.hot = s.geo.slot_at(x);
+                s.hot = s.hit(x, y);
                 s.pressed = s.hot.is_some();
                 true
             }) {
@@ -259,7 +260,7 @@ pub(crate) fn handle_msg(
             unsafe { ReleaseCapture() };
             let mut act = None;
             if let Some(s) = edit(&mut |s| {
-                let here = if y >= 0 && y < s.geo.buttons.height() { s.geo.slot_at(x) } else { None };
+                let here = s.hit(x, y);
                 if s.pressed && here.is_some() && here == s.hot && !s.disabled[here.unwrap_or(0)] {
                     act = here;
                 }

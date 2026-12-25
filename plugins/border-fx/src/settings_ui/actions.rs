@@ -1,7 +1,9 @@
 //! State transitions, live tracker snapshot, and config-file launch for the settings window.
 
-use super::layout::{Hit, LiveInfo};
-use crate::settings::{RADIUS_RANGE, Settings, TOGGLES, WIDTH_RANGE};
+use super::layout::{Hit, LiveInfo, StepperId};
+use crate::settings::{
+    BTN_HEIGHT_RANGE, BTN_RADIUS_RANGE, BTN_SPACING_RANGE, BTN_WIDTH_RANGE, RADIUS_RANGE, Settings, TOGGLES, WIDTH_RANGE,
+};
 use crate::store;
 use std::ptr::null;
 use windows_sys::Win32::Foundation::HWND;
@@ -55,16 +57,30 @@ pub(super) fn open_config_file(hwnd: HWND, s: &Settings) {
     }
 }
 
+fn step_auto(cur: u32, delta: i32, min_nz: u32, max: u32, seed: u32, step: u32) -> u32 {
+    if delta > 0 {
+        if cur == 0 { seed } else { (cur + step).min(max) }
+    } else if cur <= min_nz {
+        0
+    } else {
+        cur.saturating_sub(step).max(min_nz)
+    }
+}
+
 pub(super) fn apply_hit(s: &mut Settings, hit: Hit) {
     match hit {
         Hit::Toggle(i) => {
             let v = !TOGGLES[i].read(s);
             TOGGLES[i].write(s, v);
         }
-        Hit::WidthMinus => s.width = s.width.saturating_sub(1).max(WIDTH_RANGE.0),
-        Hit::WidthPlus => s.width = (s.width + 1).min(WIDTH_RANGE.1),
-        Hit::RadiusMinus => s.radius = s.radius.saturating_sub(1).max(RADIUS_RANGE.0),
-        Hit::RadiusPlus => s.radius = (s.radius + 1).min(RADIUS_RANGE.1),
+        Hit::Step(id, d) => match id {
+            StepperId::BorderWidth => s.width = (s.width as i32 + d).clamp(WIDTH_RANGE.0 as i32, WIDTH_RANGE.1 as i32) as u32,
+            StepperId::BorderRadius => s.radius = (s.radius as i32 + d).clamp(RADIUS_RANGE.0 as i32, RADIUS_RANGE.1 as i32) as u32,
+            StepperId::BtnWidth => s.btn.width = step_auto(s.btn.width, d, 16, BTN_WIDTH_RANGE.1, 28, 2),
+            StepperId::BtnHeight => s.btn.height = step_auto(s.btn.height, d, 12, BTN_HEIGHT_RANGE.1, 20, 2),
+            StepperId::BtnSpacing => s.btn.spacing = (s.btn.spacing as i32 + d).clamp(BTN_SPACING_RANGE.0 as i32, BTN_SPACING_RANGE.1 as i32) as u32,
+            StepperId::BtnRadius => s.btn.radius = (s.btn.radius as i32 + d).clamp(BTN_RADIUS_RANGE.0 as i32, BTN_RADIUS_RANGE.1 as i32) as u32,
+        },
         Hit::ActiveColor(rgb) => {
             s.active_color = rgb;
             s.follow_style = false;
@@ -73,7 +89,10 @@ pub(super) fn apply_hit(s: &mut Settings, hit: Hit) {
             s.inactive_color = rgb;
             s.follow_style = false;
         }
-        Hit::ButtonLayout(bl) => s.button_layout = bl,
+        Hit::ButtonLayout(bl) => {
+            s.button_layout = bl;
+            s.btn = bl.preset();
+        }
         #[cfg(feature = "inject")]
         Hit::AppToggle(exe) => s.toggle_inject_exe(&exe),
         Hit::Reset => *s = Settings::default(),

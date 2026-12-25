@@ -47,9 +47,9 @@ pub fn draw_shapes(cv: &Canvas, w: i32, h: i32, scroll: i32, l: &Layout, s: &Set
                 }
                 draw_switch(cv, *switch, scroll, TOGGLES[*idx].read(s), item.dim, c);
             }
-            ItemKind::Stepper { minus, plus, is_width, .. } => {
-                let hm = hot == Some(if *is_width { &Hit::WidthMinus } else { &Hit::RadiusMinus });
-                let hp = hot == Some(if *is_width { &Hit::WidthPlus } else { &Hit::RadiusPlus });
+            ItemKind::Stepper { id, minus, plus, .. } => {
+                let hm = hot == Some(&Hit::Step(*id, -1));
+                let hp = hot == Some(&Hit::Step(*id, 1));
                 let _ = cv.fill_round(box2(*minus, scroll), sc(5.0), 0xFF00_0000 | if hm { c.pressed } else { c.hover });
                 let _ = cv.fill_round(box2(*plus, scroll), sc(5.0), 0xFF00_0000 | if hp { c.pressed } else { c.hover });
             }
@@ -167,11 +167,11 @@ pub fn draw_text(dc: HDC, w: i32, h: i32, scroll: i32, l: &Layout, s: &Settings,
             ItemKind::Toggle { idx, .. } => {
                 text(dc, TOGGLES[*idx].label, rect(r.l + ip, t, r.r - sc(64.0), b), face, sc(13.0), col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
-            ItemKind::Stepper { label, value, unit, minus, plus, .. } => {
+            ItemKind::Stepper { label, value, unit, zero_auto, minus, plus, .. } => {
                 text(dc, label, rect(r.l + ip, t, minus.l - sc(8.0), b), face, sc(13.0), col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 text(dc, "\u{2212}", rect(minus.l, minus.t - scroll, minus.r, minus.b - scroll), face, sc(13.0), col, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 text(dc, "+", rect(plus.l, plus.t - scroll, plus.r, plus.b - scroll), face, sc(13.0), col, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                let val = format!("{value} {unit}");
+                let val = if *zero_auto && *value == 0 { "Auto".into() } else { format!("{value} {unit}") };
                 text(dc, &val, rect(minus.r, t, plus.l, b), face, sc(12.0), col, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             ItemKind::Swatches { label, swatches, .. } => {

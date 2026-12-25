@@ -22,9 +22,8 @@ pub fn draw(dc: &ID2D1DeviceContext, dw: &IDWriteFactory, ox: f32, oy: f32, w: f
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         dc.Clear(Some(&text::color(0)));
     }
-    let _ = w;
     match s.style {
-        ButtonStyle::Windows => draw_windows(dc, dw, ox, oy, h, s),
+        ButtonStyle::Windows => draw_windows(dc, dw, ox, oy, w, h, s),
         ButtonStyle::Mac => draw_mac(dc, ox, oy, h, s),
     }
 }
@@ -38,33 +37,46 @@ fn fill_round(dc: &ID2D1DeviceContext, rect: D2D_RECT_F, radius: f32, argb: u32)
     true
 }
 
-fn draw_windows(dc: &ID2D1DeviceContext, dw: &IDWriteFactory, ox: f32, oy: f32, h: f32, s: &State) -> bool {
-    let sc = |v: f32| v * s.scale;
-    let (inset_x, inset_y, rad) = buttons_paint::pill_metrics(s, h);
+fn stroke_round(dc: &ID2D1DeviceContext, rect: D2D_RECT_F, radius: f32, width: f32, argb: u32) {
+    let Ok(brush) = (unsafe { dc.CreateSolidColorBrush(&text::color(argb), None) }) else {
+        return;
+    };
+    let inset = width * 0.5;
+    let r = D2D_RECT_F { left: rect.left + inset, top: rect.top + inset, right: rect.right - inset, bottom: rect.bottom - inset };
+    let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: (radius - inset).max(0.0), radiusY: (radius - inset).max(0.0) };
+    unsafe { dc.DrawRoundedRectangle(&rr, &brush, width, None) };
+}
 
-    for (i, slot) in s.slots().enumerate() {
-        let Some((x0, x1)) = slot else { continue };
-        if let Some(fill) = buttons_paint::button_fill(s, i) {
-            let pill = D2D_RECT_F {
-                left: ox + x0 as f32 + inset_x,
-                top: oy + inset_y,
-                right: ox + x1 as f32 - inset_x,
-                bottom: oy + h - inset_y,
-            };
-            if !fill_round(dc, pill, rad, 0xFF00_0000 | fill) {
+fn draw_windows(dc: &ID2D1DeviceContext, dw: &IDWriteFactory, ox: f32, oy: f32, w: f32, h: f32, s: &State) -> bool {
+    let bl = crate::btngeo::compute(s.geo.slots, w, h, s.scale, s.zoomed, s.layout, s.metrics);
+    for (i, slot) in bl.rects.iter().enumerate() {
+        let Some(br) = *slot else { continue };
+        let pill = D2D_RECT_F { left: ox + br.l, top: oy + br.t, right: ox + br.r, bottom: oy + br.b };
+        let fill = buttons_paint::button_fill(s, i);
+        if let Some(rgb) = fill {
+            if !fill_round(dc, pill, br.radius, 0xFF00_0000 | rgb) {
                 return false;
             }
+        } else if !s.disabled[i] {
+            if let Some(rest) = buttons_paint::centered_rest_fill(s) {
+                if !fill_round(dc, pill, br.radius, rest) {
+                    return false;
+                }
+            }
+        }
+        if let Some(rim) = buttons_paint::centered_rim(s, i, fill.is_some()) {
+            stroke_round(dc, pill, br.radius, s.scale.max(1.0), rim);
         }
     }
 
-    let Some(fmt) = text::make_format(dw, GLYPH_FACE, sc(10.0), DWRITE_TEXT_ALIGNMENT_CENTER, false) else {
+    let Some(fmt) = text::make_format(dw, GLYPH_FACE, buttons_paint::glyph_px(s), DWRITE_TEXT_ALIGNMENT_CENTER, false) else {
         return false;
     };
-    for (i, slot) in s.slots().enumerate() {
-        let Some((x0, x1)) = slot else { continue };
+    for (i, slot) in bl.rects.iter().enumerate() {
+        let Some(br) = *slot else { continue };
         let glyph = [MINIMIZE, if s.zoomed { RESTORE } else { MAXIMIZE }, CLOSE][i];
         let color = buttons_paint::glyph_color(s, i);
-        let r = D2D_RECT_F { left: ox + x0 as f32, top: oy, right: ox + x1 as f32, bottom: oy + h };
+        let r = D2D_RECT_F { left: ox + br.l, top: oy + br.t, right: ox + br.r, bottom: oy + br.b };
         if !text::draw_text(dc, &fmt, glyph, r, 0xFF00_0000 | color) {
             return false;
         }

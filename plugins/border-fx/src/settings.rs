@@ -1,7 +1,7 @@
 //! User-facing BorderFX settings, saved in WinRust's flat `key=value` format (`%ProgramData%\WinRust\border-fx.txt`)
 //! so WinRust's future extension system can read and drive the exact same file without migration.
 
-use crate::config::ButtonLayout;
+use crate::config::{ButtonLayout, ButtonMetrics};
 use std::fmt::Write as _;
 
 /// One on/off setting: its file key, UI section, and accessor pair.
@@ -44,6 +44,10 @@ pub const INACTIVE_SWATCHES: [u32; 6] = [
 
 pub const WIDTH_RANGE: (u32, u32) = (1, 6);
 pub const RADIUS_RANGE: (u32, u32) = (0, 20);
+pub const BTN_WIDTH_RANGE: (u32, u32) = (0, 56);
+pub const BTN_HEIGHT_RANGE: (u32, u32) = (0, 36);
+pub const BTN_SPACING_RANGE: (u32, u32) = (0, 16);
+pub const BTN_RADIUS_RANGE: (u32, u32) = (0, 16);
 
 /// All user-editable settings persisted to `%ProgramData%\WinRust\border-fx.txt`.
 #[derive(Clone, PartialEq, Debug)]
@@ -60,6 +64,7 @@ pub struct Settings {
     pub mac_colored_buttons: bool,
     pub mac_always_colored: bool,
     pub button_layout: ButtonLayout,
+    pub btn: ButtonMetrics,
     pub width: u32,
     pub radius: u32,
     /// Optional comma-separated user additions/overrides to the denied exe list (empty = use built-in defaults).
@@ -86,7 +91,8 @@ impl Default for Settings {
             vsync_pacer: true,
             mac_colored_buttons: false,
             mac_always_colored: false,
-            button_layout: ButtonLayout::Classic,
+            button_layout: ButtonLayout::Centered,
+            btn: ButtonLayout::Centered.preset(),
             width: 2,
             radius: 8,
             deny_exe: Vec::new(),
@@ -154,42 +160,32 @@ impl Settings {
     /// Parses the `key=value` file (unknown keys and junk ignored; missing keys keep defaults).
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
+        let (mut has_w, mut has_h, mut has_sp, mut has_r) = (false, false, false, false);
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
             let on = matches!(v, "1" | "true" | "on" | "yes");
             match k {
-                "width" => {
-                    if let Ok(w) = v.parse::<u32>() {
-                        s.width = w.clamp(WIDTH_RANGE.0, WIDTH_RANGE.1);
-                    }
-                }
-                "radius" => {
-                    if let Ok(r) = v.parse::<u32>() {
-                        s.radius = r.clamp(RADIUS_RANGE.0, RADIUS_RANGE.1);
-                    }
-                }
-                "active_color" => {
-                    if let Some(c) = parse_hex_rgb(v) {
-                        s.active_color = c;
-                    }
-                }
-                "inactive_color" => {
-                    if let Some(c) = parse_hex_rgb(v) {
-                        s.inactive_color = c;
-                    }
-                }
+                "width" => if let Ok(w) = v.parse::<u32>() { s.width = w.clamp(WIDTH_RANGE.0, WIDTH_RANGE.1); },
+                "radius" => if let Ok(r) = v.parse::<u32>() { s.radius = r.clamp(RADIUS_RANGE.0, RADIUS_RANGE.1); },
+                "active_color" => if let Some(c) = parse_hex_rgb(v) { s.active_color = c; },
+                "inactive_color" => if let Some(c) = parse_hex_rgb(v) { s.inactive_color = c; },
                 "button_layout" => s.button_layout = ButtonLayout::parse(v),
+                "btn_width" => if let Ok(x) = v.parse::<u32>() { s.btn.width = x.clamp(BTN_WIDTH_RANGE.0, BTN_WIDTH_RANGE.1); has_w = true; },
+                "btn_height" => if let Ok(x) = v.parse::<u32>() { s.btn.height = x.clamp(BTN_HEIGHT_RANGE.0, BTN_HEIGHT_RANGE.1); has_h = true; },
+                "btn_spacing" => if let Ok(x) = v.parse::<u32>() { s.btn.spacing = x.clamp(BTN_SPACING_RANGE.0, BTN_SPACING_RANGE.1); has_sp = true; },
+                "btn_radius" => if let Ok(x) = v.parse::<u32>() { s.btn.radius = x.clamp(BTN_RADIUS_RANGE.0, BTN_RADIUS_RANGE.1); has_r = true; },
                 "deny_exe" => s.deny_exe = parse_exe_list(v),
                 #[cfg(feature = "inject")]
                 "inject_allow_exe" => s.inject_allow_exe = parse_exe_list(v),
-                _ => {
-                    if let Some(t) = TOGGLES.iter().find(|t| t.key == k) {
-                        t.write(&mut s, on);
-                    }
-                }
+                _ => if let Some(t) = TOGGLES.iter().find(|t| t.key == k) { t.write(&mut s, on); },
             }
         }
+        let p = s.button_layout.preset();
+        if !has_w { s.btn.width = p.width; }
+        if !has_h { s.btn.height = p.height; }
+        if !has_sp { s.btn.spacing = p.spacing; }
+        if !has_r { s.btn.radius = p.radius; }
         s
     }
 
@@ -203,6 +199,10 @@ impl Settings {
         let _ = writeln!(out, "active_color={:06X}", self.active_color & 0xFF_FFFF);
         let _ = writeln!(out, "inactive_color={:06X}", self.inactive_color & 0xFF_FFFF);
         let _ = writeln!(out, "button_layout={}", self.button_layout.name());
+        let _ = writeln!(out, "btn_width={}", self.btn.width);
+        let _ = writeln!(out, "btn_height={}", self.btn.height);
+        let _ = writeln!(out, "btn_spacing={}", self.btn.spacing);
+        let _ = writeln!(out, "btn_radius={}", self.btn.radius);
         if !self.deny_exe.is_empty() {
             let _ = writeln!(out, "deny_exe={}", self.deny_exe.join(","));
         }
@@ -239,6 +239,7 @@ impl Settings {
         cfg.caption.dark_native = self.dark_native;
         cfg.caption.button_style = ButtonStyle::Windows;
         cfg.caption.button_layout = self.button_layout;
+        cfg.caption.button_metrics = self.btn;
         cfg.caption.mac_colored_buttons = self.mac_colored_buttons;
         cfg.caption.mac_always_colored = self.mac_always_colored;
         let _ = MacColor::Always;
@@ -267,7 +268,8 @@ mod tests {
         s.replace_titlebars = false;
         s.mac_colored_buttons = true;
         s.mac_always_colored = true;
-        s.button_layout = ButtonLayout::Centered;
+        s.button_layout = ButtonLayout::Native;
+        s.btn = ButtonMetrics { width: 32, height: 22, spacing: 5, radius: 9 };
         s.vsync_pacer = false;
         s.width = 4;
         s.radius = 14;

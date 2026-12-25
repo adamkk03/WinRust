@@ -8,6 +8,7 @@
 #[macro_use]
 extern crate winrust_common;
 
+mod btngeo;
 mod buttons;
 mod buttons_paint;
 mod capgeo;

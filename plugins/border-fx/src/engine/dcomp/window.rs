@@ -61,7 +61,7 @@ fn apply_clip(c: &IDCompositionRectangleClip, l: f32, t: f32, r: f32, b: f32, ra
 pub struct Host {
     hwnd: HWND,
     _target: IDCompositionTarget,
-    _root: IDCompositionVisual2,
+    root: IDCompositionVisual2,
     outer_clip: IDCompositionRectangleClip,
     ring: RingVisual,
     caption_root: IDCompositionVisual2,
@@ -75,6 +75,9 @@ pub struct Host {
     /// True in `ButtonLayout::Centered` when border matches title bg: title & buttons expand into top pad so they sit
     /// optically dead-center between the outer top edge and the menu/client area below.
     center_top: bool,
+    /// True in `ButtonLayout::Native`: stacks `ring` ABOVE `caption_root` so the border cleanly frames the basic
+    /// rectangle close button with a crisp rounded top-right corner.
+    border_on_top: bool,
     has_border: bool,
     rect: Rect,
     visible: bool,
@@ -112,22 +115,33 @@ impl Host {
             Ok((target, root, outer_clip, ring, caption_root, inner_clip))
         };
         match make() {
-            Ok((_target, _root, outer_clip, ring, caption_root, inner_clip)) => Some(Host {
-                hwnd, _target, _root, outer_clip, ring, caption_root, inner_clip,
+            Ok((_target, root, outer_clip, ring, caption_root, inner_clip)) => Some(Host {
+                hwnd, _target, root, outer_clip, ring, caption_root, inner_clip,
                 title: None, buttons: None, pad: 0, edge: 0, outer_radius: 0.0, inner_radius: 0.0,
-                center_top: false, has_border: false, rect: Rect::default(), visible: false,
+                center_top: false, border_on_top: false, has_border: false, rect: Rect::default(), visible: false,
             }),
             Err(_) => { unsafe { DestroyWindow(hwnd) }; None }
         }
     }
 
+    fn set_border_on_top(&mut self, on_top: bool) {
+        if on_top == self.border_on_top { return; }
+        unsafe {
+            let _ = self.root.RemoveVisual(&self.caption_root);
+            let _ = self.root.AddVisual(&self.caption_root, !on_top, self.ring.visual());
+        }
+        self.border_on_top = on_top;
+    }
+
     fn update_clips(&self, w: i32, h: i32) {
         apply_clip(&self.outer_clip, 0.0, 0.0, w as f32, h as f32, self.outer_radius);
         let e = self.edge as f32;
+        let (r, b) = ((w as f32 - e).max(e), (h as f32 - e).max(0.0));
         if self.center_top {
-            apply_clip(&self.inner_clip, e, 0.0, (w as f32 - e).max(e), (h as f32 - e).max(0.0), 0.0);
+            apply_clip(&self.inner_clip, e, 0.0, r, b, 0.0);
         } else {
-            apply_clip(&self.inner_clip, e, e, (w as f32 - e).max(e), (h as f32 - e).max(e), self.inner_radius);
+            // In border-on-top mode, ring masks the inner corner with its own anti-aliased curve (zero seam).
+            apply_clip(&self.inner_clip, e, e, r, b.max(e), if self.border_on_top { 0.0 } else { self.inner_radius });
         }
     }
 
@@ -146,37 +160,29 @@ impl Host {
             bottom: input.frame.bottom + pad,
         };
         let (w, h) = (r.width(), r.height());
-        if w <= 0 || h <= 0 {
-            return false;
-        }
+        if w <= 0 || h <= 0 { return false; }
         if r != self.rect {
             unsafe { SetWindowPos(self.hwnd, null_mut(), r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
             self.rect = r;
         }
         self.pad = pad;
 
-        let mut ok = true;
+        let (mut ok, mut on_top) = (true, false);
         match border {
             Some(look) => {
-                self.has_border = true;
-                self.edge = look.pad + look.overlap;
-                self.outer_radius = look.outer_radius;
-                self.inner_radius = look.inner_radius;
+                (self.has_border, self.edge, self.outer_radius, self.inner_radius) =
+                    (true, look.pad + look.overlap, look.outer_radius, look.inner_radius);
+                on_top = input.caption.button_layout == ButtonLayout::Native;
                 self.center_top = input.caption.button_layout == ButtonLayout::Centered
                     && (look.argb & 0x00FF_FFFF) == (input.colors.bg & 0x00FF_FFFF);
-                if !self.ring.update(dev, w, h, look) {
-                    ok = false;
-                }
+                if !self.ring.update(dev, w, h, look) { ok = false; }
             }
             None => {
-                self.has_border = false;
-                self.edge = 0;
-                self.outer_radius = 0.0;
-                self.inner_radius = 0.0;
-                self.center_top = false;
+                (self.has_border, self.edge, self.outer_radius, self.inner_radius, self.center_top) = (false, 0, 0.0, 0.0, false);
                 self.ring.hide();
             }
         }
+        self.set_border_on_top(on_top);
         self.update_clips(w, h);
 
         match cap_geo {

@@ -109,6 +109,8 @@ pub struct ButtonsVisual {
     visual: IDCompositionVisual2,
     catcher: HWND,
     rect: Rect,
+    catcher_rect: Rect,
+    catcher_dx: i32,
     painted: bool,
     visible: bool,
 }
@@ -144,7 +146,7 @@ impl ButtonsVisual {
                         Surface { dcomp: dev.dcomp.clone(), dw: dev.dw.clone(), visual: visual.clone(), surface, cap: (0, 0) },
                     );
                 });
-                Some(ButtonsVisual { visual, catcher, rect: Rect::default(), painted: false, visible: false })
+                Some(ButtonsVisual { visual, catcher, rect: Rect::default(), catcher_rect: Rect::default(), catcher_dx: 0, painted: false, visible: false })
             }
             Err(_) => {
                 unsafe { DestroyWindow(catcher) };
@@ -177,15 +179,20 @@ impl ButtonsVisual {
         if w <= 0 || h <= 0 {
             return;
         }
+        let bl = crate::btngeo::compute(geo.slots, w as f32, h as f32, scale, zoomed, cap.button_layout, cap.button_metrics);
+        let dx = bl.catcher_dx.clamp(0, (w - 1).max(0));
+        let cr = Rect { left: r.left + dx, ..r };
         unsafe {
             let _ = self.visual.SetOffsetX2((r.left - host_left) as f32);
             let _ = self.visual.SetOffsetY2((r.top - host_top) as f32);
         }
-        if r != self.rect {
-            unsafe { SetWindowPos(self.catcher, null_mut(), r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
-            self.rect = r;
+        if cr != self.catcher_rect {
+            unsafe { SetWindowPos(self.catcher, null_mut(), cr.left, cr.top, cr.width(), cr.height(), SWP_NOZORDER | SWP_NOACTIVATE) };
+            self.catcher_rect = cr;
         }
-        let (s, changed) = buttons::sync_state(self.catcher, owner, geo, focused, colors, scale, zoomed, disabled, cap);
+        self.rect = r;
+        self.catcher_dx = dx;
+        let (s, changed) = buttons::sync_state(self.catcher, owner, geo, focused, colors, scale, zoomed, disabled, cap, dx);
         if changed || !self.painted {
             self.painted = repaint(self.catcher, &s, false);
         }
@@ -197,14 +204,16 @@ impl ButtonsVisual {
         if !self.painted || r.width() != self.rect.width() || r.height() != self.rect.height() {
             return false;
         }
+        let cr = Rect { left: r.left + self.catcher_dx, ..r };
         unsafe {
             let _ = self.visual.SetOffsetX2((r.left - host_left) as f32);
             let _ = self.visual.SetOffsetY2((r.top - host_top) as f32);
         }
-        if r != self.rect {
-            unsafe { SetWindowPos(self.catcher, null_mut(), r.left, r.top, r.width(), r.height(), SWP_NOZORDER | SWP_NOACTIVATE) };
-            self.rect = r;
+        if cr != self.catcher_rect {
+            unsafe { SetWindowPos(self.catcher, null_mut(), cr.left, cr.top, cr.width(), cr.height(), SWP_NOZORDER | SWP_NOACTIVATE) };
+            self.catcher_rect = cr;
         }
+        self.rect = r;
         buttons::update_geo(self.catcher, geo);
         true
     }

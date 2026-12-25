@@ -43,11 +43,6 @@ impl Geo {
         Rect { right: self.buttons.left, ..self.bar }
     }
 
-    /// Which button (0 minimize, 1 maximize, 2 close) is at `x` px from `buttons.left`.
-    pub fn slot_at(&self, x: i32) -> Option<usize> {
-        self.slots.iter().position(|s| s.is_some_and(|(a, b)| x >= a && x < b))
-    }
-
     /// Recomputes the title bar for a new frame arithmetically without sending `WM_GETTITLEBARINFOEX`.
     pub fn for_frame(&self, frame: Rect) -> Geo {
         let s = self.side_inset;
@@ -113,9 +108,6 @@ mod tests {
         assert_eq!(g.group_w, 177);
         assert_eq!(g.slots, [Some((0, 60)), Some((60, 119)), Some((118, 177))]);
         assert_eq!(g.title(), r(385, 251, 988, 289));
-        assert_eq!(g.slot_at(10), Some(0));
-        assert_eq!(g.slot_at(130), Some(2));
-        assert_eq!(g.slot_at(500), None);
     }
 
     #[test]

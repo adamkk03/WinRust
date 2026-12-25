@@ -103,28 +103,54 @@ impl MacColor {
     }
 }
 
-/// Placement & pill proportions of the caption buttons (switchable live in Settings).
+/// Placement & visual style preset for caption buttons (switchable live in Settings).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum ButtonLayout { #[default] Classic, Centered, Flush, Compact }
+pub enum ButtonLayout { Native, #[default] Centered, Classic, Compact }
+
+/// User-tunable caption button dimensions (logical px; `0` width/height = auto-fit).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ButtonMetrics {
+    pub width: u32,
+    pub height: u32,
+    pub spacing: u32,
+    pub radius: u32,
+}
+
+impl Default for ButtonMetrics {
+    fn default() -> Self {
+        ButtonLayout::default().preset()
+    }
+}
 
 impl ButtonLayout {
-    pub const ALL: [ButtonLayout; 4] = [ButtonLayout::Classic, ButtonLayout::Centered, ButtonLayout::Flush, ButtonLayout::Compact];
+    pub const ALL: [ButtonLayout; 4] = [ButtonLayout::Native, ButtonLayout::Centered, ButtonLayout::Classic, ButtonLayout::Compact];
     pub fn parse(s: &str) -> ButtonLayout {
         match s.trim().to_ascii_lowercase().as_str() {
-            "centered" => ButtonLayout::Centered, "flush" => ButtonLayout::Flush, "compact" => ButtonLayout::Compact,
-            _ => ButtonLayout::Classic,
+            "native" | "flush" => ButtonLayout::Native,
+            "classic" => ButtonLayout::Classic,
+            "compact" => ButtonLayout::Compact,
+            _ => ButtonLayout::Centered,
         }
     }
     pub fn name(self) -> &'static str {
         match self {
-            ButtonLayout::Classic => "classic", ButtonLayout::Centered => "centered",
-            ButtonLayout::Flush => "flush", ButtonLayout::Compact => "compact",
+            ButtonLayout::Native => "native", ButtonLayout::Centered => "centered",
+            ButtonLayout::Classic => "classic", ButtonLayout::Compact => "compact",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
-            ButtonLayout::Classic => "Classic", ButtonLayout::Centered => "Centered",
-            ButtonLayout::Flush => "Flush", ButtonLayout::Compact => "Compact",
+            ButtonLayout::Native => "Native", ButtonLayout::Centered => "Centered",
+            ButtonLayout::Classic => "Classic", ButtonLayout::Compact => "Compact",
+        }
+    }
+    /// Curated `(width, height, spacing, radius)` defaults applied when picking a preset.
+    pub fn preset(self) -> ButtonMetrics {
+        match self {
+            ButtonLayout::Native => ButtonMetrics { width: 0, height: 0, spacing: 0, radius: 0 },
+            ButtonLayout::Centered => ButtonMetrics { width: 28, height: 20, spacing: 6, radius: 7 },
+            ButtonLayout::Classic => ButtonMetrics { width: 38, height: 22, spacing: 6, radius: 6 },
+            ButtonLayout::Compact => ButtonMetrics { width: 36, height: 18, spacing: 8, radius: 6 },
         }
     }
 }
@@ -138,8 +164,10 @@ pub struct Caption {
     pub dark_native: bool,
     /// Windows-11 glyph buttons or macOS traffic-light dots.
     pub button_style: ButtonStyle,
-    /// Pill proportions & vertical alignment of the caption buttons.
+    /// Placement & visual style preset for caption buttons.
     pub button_layout: ButtonLayout,
+    /// Tunable width, height, spacing and corner radius of the caption buttons.
+    pub button_metrics: ButtonMetrics,
     /// For the macOS dots: when the colour shows.
     pub mac_color: MacColor,
     /// Keep the Windows button shape and glyph, but fill each with its macOS traffic-light colour.
@@ -150,11 +178,13 @@ pub struct Caption {
 
 impl Default for Caption {
     fn default() -> Self {
+        let button_layout = ButtonLayout::default();
         Caption {
             enabled: true,
             dark_native: true,
             button_style: ButtonStyle::Windows,
-            button_layout: ButtonLayout::Classic,
+            button_layout,
+            button_metrics: button_layout.preset(),
             mac_color: MacColor::Always,
             mac_colored_buttons: false,
             mac_always_colored: false,
