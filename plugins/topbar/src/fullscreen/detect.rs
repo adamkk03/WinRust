@@ -3,7 +3,7 @@ use super::rules::{back_to_own_window, left_for_real};
 use windows_sys::Win32::Graphics::Dwm::DWMWA_CLOAKED;
 
 /// How long `fg` has held the front, when it is an ordinary shown window of another program than `w`.
-unsafe fn front_of_another_program(w: HWND, fg: HWND) -> Option<u64> {
+pub(super) unsafe fn front_of_another_program(w: HWND, fg: HWND) -> Option<u64> {
     let now = now_ms();
     let (was, since) = FS_FRONT.get();
     let since = if was == fg as isize {
@@ -22,16 +22,6 @@ unsafe fn front_of_another_program(w: HWND, fg: HWND) -> Option<u64> {
 /// A maximized window does not: the bar's reserved strip keeps it below the bar.
 pub(crate) unsafe fn fullscreen_now(bar: HWND) -> bool {
     fullscreen_monitors(bar).iter().any(|&m| m == crate::barmon::rect())
-}
-
-pub(super) fn quns_is_fullscreen(state: i32) -> bool {
-    matches!(state, 2..=4) // QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE
-}
-
-/// True when Windows reports a fullscreen game, video, or presentation via `SHQueryUserNotificationState`.
-pub(crate) unsafe fn quns_fullscreen() -> bool {
-    let mut q = 0;
-    windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut q) >= 0 && quns_is_fullscreen(q)
 }
 
 /// Working on another screen leaves a fullscreen game in place, but Alt+Esc can lower it without minimizing it.
@@ -149,9 +139,9 @@ pub(super) unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     let m = mi.rcMonitor;
     // A fullscreen game brought back with Alt+Tab gets the foreground while still minimized and only then switches the screen
     // over: if the bar stayed on top then, the game lost fullscreen again. The window that was fullscreen counts as such
-    // while it comes back, and so does any Direct3D game Windows itself reports as fullscreen.
+    // while it comes back, and so does any Direct3D game Windows itself reports as fullscreen, unless the keys left it.
     let mut quns = 0;
-    if windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut quns) >= 0 && quns == 3 {
+    if !super::alt_esc::left_with_keys(fg) && windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut quns) >= 0 && quns == 3 {
         return Some(m); // QUNS_RUNNING_D3D_FULL_SCREEN
     }
     if IsIconic(fg) != 0 {
@@ -213,7 +203,7 @@ pub(super) unsafe fn fs_settled(now_fs: bool) -> bool {
     // the same window back with a frame (video left fullscreen) or gone: no game switching, no wait (#269)
     let w = FS_WND.get() as HWND;
     let fg = GetForegroundWindow();
-    if !w.is_null() && (IsWindow(w) == 0 || (fg == w && IsIconic(w) == 0 && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION)) {
+    if !w.is_null() && (IsWindow(w) == 0 || (fg == w && IsIconic(w) == 0 && !bare(GetWindowLongW(w, GWL_STYLE) as u32))) {
         FS_OFF.set(0);
         return false;
     }

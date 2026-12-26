@@ -15,10 +15,11 @@ pub(super) fn load_read(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTim
     load_with(h, dir, Some((seen, sort, rows)));
 }
 
-/// Another view of the folder on screen: its rows are laid out anew, the disk is not read.
+/// Another view of the folder or the search results on screen: the rows are laid out anew, the disk is not read.
 pub(crate) fn relist(h: HWND) {
+    if ui::searching() { return relist_hits(h); }
     let dir = cur_dir();
-    if desk() || ui::searching() || this_pc(&dir) || dir.as_os_str().is_empty() { return load(h, dir); }
+    if desk() || this_pc(&dir) || dir.as_os_str().is_empty() { return load(h, dir); }
     let mut rows: Vec<Row> = ST.with_borrow_mut(|st| {
         let State { rows, hidden, .. } = st;
         rows.drain(..).chain(hidden.iter_mut().flat_map(std::mem::take)).filter(|r| !r.hdr).collect()
@@ -36,12 +37,12 @@ fn load_with(h: HWND, dir: PathBuf, ready: Option<Ready>) {
     let seen = ready.as_ref().map_or_else(|| changed_at(&dir), |r| r.0); // taken before reading, so a change in between is not missed
     let sort = (SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
     let set_sort = |(col, asc)| { SORT_COL.store(col, Relaxed); SORT_ASC.store(asc, Relaxed); };
-    let view_before = (view_size(), ST.with_borrow(|st| st.thumbs));
+    let view_before = { let (t, s) = viewmode::current_view(); (s, t) };
     if !desk() {
         let (folder_sort, folder_view) = folders::for_dir(&dir); // each folder has its own sort and view
         set_sort(folder_sort);
-        // a view picked in a search or an archive is not remembered: it stays until the window goes elsewhere
-        if moved || !ui::searching() && !in_zip() {
+        // a view picked in an archive is not remembered: it stays until the window goes elsewhere
+        if moved || !in_zip() {
             apply_folder_view(folder_view.1, folder_view.0);
         }
         if moved { remember_scroll(); }
@@ -97,9 +98,10 @@ pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTim
     let (same, thumbs, prev_collapsed, old_active) = ST.with_borrow(|st| (st.dir == dir, st.thumbs, st.collapsed.clone(), st.list));
     let collapsed = if same { prev_collapsed } else { Default::default() };
     let by = group_by(&dir);
-    let grouped_icons = thumbs && by.is_some();
+    let list_mode = thumbs && viewmode::list() && !this_pc(&dir);
+    let grouped_icons = thumbs && !list_mode && by.is_some();
     let groups = group_titles(&rows, by);
-    let hidden = if grouped_icons { vec![] } else { insert_headers(&mut rows, &groups, &collapsed) };
+    let hidden = if grouped_icons || list_mode { vec![] } else { insert_headers(&mut rows, &groups, &collapsed) };
     SEEN_CHANGE.set(seen);
     if !desk() { before_load(same); }
     ABSORB_POLLS.set(0);
@@ -138,12 +140,14 @@ pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTim
     if desk() {
         put(list, LVM_DELETEALLITEMS, 0, 0);
         desk::fill(list, n);
+        desk::autosort::after_reload(list);
     } else if grouped_icons {
         unsafe { fill_icon_groups(list, same && old_active == list); }
     } else if same {
         let mut none: LVITEMW = unsafe { std::mem::zeroed() };
         none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
         put(list, LVM_SETITEMSTATE, usize::MAX, &none as *const _ as isize); // rows moved: selection would hit others
+        put(list, LVM_SETSELECTIONMARK, 0, -1);
         put(list, LVM_SETITEMCOUNT, n, 2); // LVSICF_NOSCROLL
     } else {
         put(list, LVM_DELETEALLITEMS, 0, 0);

@@ -276,11 +276,13 @@ fn layout_grid(list: HWND, persist_new: bool) {
 
 // ---------- moving icons ----------
 
+pub(crate) mod autosort;
 mod drag;
 mod place;
 mod wallpaper;
 mod wallpaper_we;
 pub use drag::{drag_end, drag_icon, drag_preview_begin, drag_start, dragging, dropped_here, forget_if_cancelled};
+pub(crate) use drag::inserting;
 pub(super) use drag::{drag_update_preview_at, hide_preview_ghost};
 pub(crate) use place::expect_new_at;
 pub use wallpaper::{check_live, check_work_area, context_key, context_menu, defview_proc, erase, list_offset, place_list, spawn_workerw, work_area_changed, workerw_proc};
@@ -343,6 +345,24 @@ mod tests {
                 assert!(g.at(c).0 + cell <= width, "{cell} px cells on {width} px");
             }
         }
+    }
+
+    #[test]
+    fn adaptive_grid_preserves_edge_icon_positions_across_refresh() {
+        // #2634: 1920x1080 @ 100% Medium with 48px taskbar (work area 1920x1020) uses 80x92 cells (24x11).
+        let cx = super::super::desktop_col_spacing(1920, 78);
+        let cy = super::super::desktop_row_spacing(1020, 98);
+        assert_eq!((cx, cy), (80, 92));
+        let g = Grid::new(cx, cy, &[(0, 0, 1920, 1020)]);
+        assert!(g.edge.is_empty(), "adaptive 80px columns fill 1920px cleanly without an overlapping edge column");
+        for c in [(0, 0), (0, 10), (23, 0), (23, 10)] {
+            let saved = g.at(c);
+            assert_eq!(g.cell(saved), Some(c));
+            assert_eq!(super::place::loose_cell(&g, saved), Some(c));
+        }
+        assert_eq!(g.at((23, 10)), (23 * 80, 10 * 92));
+        assert_eq!(g.cell((1920, 0)), None);
+        assert_eq!(g.cell((0, 1020)), None);
     }
 
     #[test]

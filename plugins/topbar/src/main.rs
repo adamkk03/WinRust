@@ -3,6 +3,11 @@
 // volume, battery and date/time on the right. `--restore` brings the normal taskbar back (used by uninstall).
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
+// Heap profiling with dhat, gated behind the `dhat` feature so normal builds keep the system allocator.
+// Enables `bench_background_allocs` (see main_tests.rs); run it with `--features dhat`.
+#[cfg(feature = "dhat")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
 use std::{
     cell::{Cell, RefCell},
     mem::{size_of, zeroed},
@@ -23,6 +28,7 @@ mod app_icon; // the app-icon size rule, pure so it can be tested on any host
 mod clip;
 mod rec; // screen recording into an MP4 file
 mod icon_contrast;
+mod system_theme;
 mod widgets; // the mods' widgets on the bar
 mod emoji;
 mod hist;
@@ -182,7 +188,7 @@ use windows_sys::Win32::{
 
 /// Right click on Start: the Win+X menu (Explorer's own is gone with the bar).
 /// Win+X: (label in ru/en/ja/pt/zh, target); "!" targets are actions of ours, the rest goes through `open`.
-const WINX_TOOLS: [(&str, &str, &str, &str, &str, &str); 16] = [
+const WINX_TOOLS: [(&str, &str, &str, &str, &str, &str); 17] = [
     ("Центр мобильности", "Mobility Center", "モビリティ センター", "Central de Mobilidade", "移动中心", "mblctr.exe"),
     ("Приложения и возможности", "Apps and Features", "アプリと機能", "Aplicativos e Recursos", "应用和功能", "ms-settings:appsfeatures"),
     ("Электропитание", "Power Options", "電源オプション", "Opções de Energia", "电源选项", "powercfg.cpl"),
@@ -193,6 +199,7 @@ const WINX_TOOLS: [(&str, &str, &str, &str, &str, &str); 16] = [
     ("Управление дисками", "Disk Management", "ディスクの管理", "Gerenciamento de Disco", "磁盘管理", "diskmgmt.msc"),
     ("Управление компьютером", "Computer Management", "コンピューターの管理", "Gerenciamento do Computador", "计算机管理", "compmgmt.msc"),
     ("Терминал", "Terminal", "ターミナル", "Terminal", "终端", "!term"),
+    ("Терминал (администратор)", "Terminal (Admin)", "ターミナル (管理者)", "Terminal (Administrador)", "终端 (管理员)", "!term_admin"),
     ("Диспетчер задач", "Task Manager", "タスク マネージャー", "Gerenciador de Tarefas", "任务管理器", "taskmgr.exe"),
     ("Параметры", "Settings", "設定", "Configurações", "设置", "ms-settings:"),
     ("Проводник", "File Explorer", "エクスプローラー", "Explorador de Arquivos", "文件资源管理器", "shell:MyComputerFolder"),
@@ -209,9 +216,10 @@ const WINX_POWER: [(&str, &str, &str, &str, &str, &str); 5] = [
 ];
 /// The letters of each Win+X item in order, Windows' own (#321): Win+X, U, U shuts down; U, R restarts. The test below
 /// keeps them on their items: one item added on top once shifted them all, and U, U hibernated.
-const WINX_KEYS: [&str; 21] = ["b", "f", "o", "v", "y", "m", "w", "k", "g", "i", "t", "n", "e", "r", "d", "", "", "us", "uh", "ur", "uu"];
+const WINX_KEYS: [&str; 22] = ["b", "f", "o", "v", "y", "m", "w", "k", "g", "i", "a", "t", "n", "e", "r", "d", "", "", "us", "uh", "ur", "uu"];
 
 fn main() {
+    winrust_common::launch::trust_env();
     winrust_common::crash::log_panics("topbar");
     if std::env::args().len() == 1 && winrust_common::launch::leave_job() {
         return; // the bar of an account without admin rights, from its logon task

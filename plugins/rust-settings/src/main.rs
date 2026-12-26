@@ -61,6 +61,7 @@ mod sidebar;
 mod draw;
 mod input;
 mod keys;
+mod pick_keys;
 mod prompts;
 use labels::*;
 use rows::*;
@@ -103,6 +104,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--sec") {
         std::process::exit(security::run_cli(&args[2..])); // elevated helper for system security writes
     }
+    if args.get(1).map(String::as_str) == Some("--set-dns") {
+        std::process::exit(net::dns::run_cli(&args[2..])); // elevated helper for adapter DNS writes
+    }
     if args.get(1).map(String::as_str) == Some("--restart-component") {
         let target = args.get(2).map(String::as_str).unwrap_or("all");
         if target != "all" && winrust_common::install::component_exe_paths(target).is_empty() {
@@ -114,6 +118,9 @@ fn main() {
             winrust_common::install::restart_stale_component(target, |_| false, |_| 0)
         };
         std::process::exit(if r.is_ok() { 0 } else { 1 });
+    }
+    if args.get(1).map(String::as_str) == Some("--fetch") {
+        return winrust_common::terminal::fetch(); // the greeting of the WinRust profile of Windows Terminal
     }
     if args.get(1).map(String::as_str) == Some("--nightlight") {
         return ext::night_helper(); // the colour filter's background process, see ext.rs
@@ -163,7 +170,7 @@ fn main() {
         let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
         let p = winrust_common::place::centered(1010 * dpi / 96, 740 * dpi / 96);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", uk: "Параметри")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ar: "الإعدادات", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", uk: "Параметри")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
         frame(hwnd);
         winrust_common::icons::apply(hwnd, 1);
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
@@ -222,6 +229,14 @@ mod tests {
     }
 
     #[test]
+    fn date_order_reads_dashes_and_puts_impossible_dates_last() {
+        let apps = [program("Discord", "20262031"), program("Old", "20261115"), program("Roblox", "2026-12-20"), program("Undated", "")];
+        let rows = apps_rows(&apps, "", AppOrder::Date);
+        let names: Vec<_> = rows[2..].iter().map(|r| if let Row::Item(name, ..) = r { name.as_str() } else { "" }).collect();
+        assert_eq!(names, ["Roblox", "Old", "Discord", "Undated"]);
+    }
+
+    #[test]
     fn size_order_puts_the_largest_first_and_unknown_sizes_last() {
         let sized = |name: &str, kb: u32| ext::App { kb, ..program(name, "") };
         let apps = [sized("Alpha", 0), sized("Beta", 20), sized("Gamma", 3000), sized("Omega", 20)];
@@ -261,16 +276,19 @@ mod tests {
 
     #[test]
     fn rows_are_hit_by_position() {
-        assert_eq!(row_at(10, 76, 52, 3), None); // above the first row
-        assert_eq!(row_at(76, 76, 52, 3), Some(0));
-        assert_eq!(row_at(76 + 52 * 2 + 51, 76, 52, 3), Some(2));
-        assert_eq!(row_at(76 + 52 * 3, 76, 52, 3), None); // below the last row
+        let rows: Vec<Row> = (0..3).map(|_| Row::Info(String::new(), String::new())).collect();
+        let p = |v: i32| v;
+        assert_eq!(row_at(&rows, 10, 76, 0, &p), None); // above the first row
+        assert_eq!(row_at(&rows, 76, 76, 0, &p), Some(0));
+        assert_eq!(row_at(&rows, 76 + 52 * 2 + 51, 76, 0, &p), Some(2));
+        assert_eq!(row_at(&rows, 76 + 52 * 3, 76, 0, &p), None); // below the last row
     }
 
     #[test]
     fn short_pages_do_not_scroll_and_long_ones_stop_at_the_end() {
-        assert_eq!(max_scroll(3, 620), 0);
-        assert_eq!(max_scroll(20, 620), ROWS_TOP + ROW_H * 20 + 24 - 620);
+        let rows = |n: usize| -> Vec<Row> { (0..n).map(|_| Row::Info(String::new(), String::new())).collect() };
+        assert_eq!(max_scroll(&rows(3), 620), 0);
+        assert_eq!(max_scroll(&rows(20), 620), ROWS_TOP + ROW_H * 20 + 24 - 620);
     }
 
     #[test]
@@ -316,6 +334,9 @@ mod tests {
         assert_eq!(page_for("ms-settings:windowsdefender"), SECURITY_PAGE);
         assert_eq!(page_for("ms-settings:shortcuts"), SHORTCUTS_PAGE);
         assert_eq!(page_for("ms-settings:personalization-background"), WALL_PAGE);
+        assert_eq!(page_for("ms-settings:lockscreen"), WALL_PAGE);
+        assert_eq!(page_for("lockscreen"), WALL_PAGE);
+        assert_eq!(page_for("wallpaper"), WALL_PAGE);
         assert_eq!(page_for("ms-settings:defaultapps"), DEFAULT_APPS_PAGE);
         assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, 8));
         assert_eq!((page_for("bluetooth"), page_for("apps"), page_for("update"), page_for("network")), (BT_PAGE, APPS_PAGE, WU_PAGE, NET_PAGE));

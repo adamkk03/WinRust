@@ -1,10 +1,15 @@
 use super::*;
 
 pub(crate) unsafe fn close_window(w: HWND) {
-    if PostMessageW(w, WM_CLOSE, 0, 0) == 0 {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
+    if PostMessageW(w, WM_CLOSE, 0, 0) == 0 && GetLastError() == ERROR_ACCESS_DENIED {
         let mut pid = 0u32;
         GetWindowThreadProcessId(w, &mut pid);
-        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/PID {pid}")).as_ptr(), null(), SW_HIDE);
+        if pid == 0 { return; }
+        // ShellExecuteW waits for the UAC prompt.
+        crate::shared::spawn(move || {
+            ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/PID {pid}")).as_ptr(), null(), SW_HIDE);
+        });
     }
 }
 
@@ -33,6 +38,7 @@ pub(crate) unsafe fn launch_instance(button: DragButton) {
     match button {
         DragButton::Pin(lnk) => {
             let path = wstr_of(&lnk);
+            here::expect(&path);
             if let Some(rx) = file_manager::replacement() && let Some(target) = file_manager::target(&path, &rx) {
                 target.launch(&rx, true);
                 return;
@@ -47,6 +53,7 @@ pub(crate) unsafe fn launch_instance(button: DragButton) {
         DragButton::Window(w) => {
             let w = w as HWND;
             let exe = exe_of(w);
+            here::expect(&exe);
             if let Some(rx) = file_manager::replacement().filter(|_| file_manager::window(w, &exe)) {
                 open_file_manager(&rx, true);
             } else if std::path::Path::new(&exe).file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe")) {
@@ -127,6 +134,7 @@ pub(crate) unsafe fn open(path: &[u16]) {
     // the bar never takes the foreground (WS_EX_NOACTIVATE), so what it starts (via explorer / runas) may not come to the
     // front either; it did get the click, which lets it hand that right on (#207)
     AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
+    here::expect(&p);
     if winrust_common::open_this_pc(&p) {
         return;
     }

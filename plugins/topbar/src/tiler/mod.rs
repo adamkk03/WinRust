@@ -15,7 +15,7 @@ use windows::*;
 use windows::give_back; // the taskbar has one of the same name
 use places::*;
 use actions::*;
-pub(crate) use actions::{adopt, dropped, follow, settle, under_pointer};
+pub(crate) use actions::{adopt, dropped, follow, released, settle, under_pointer};
 pub(crate) use anim::{cancel, glide};
 pub(crate) use windows::{Aware, put};
 
@@ -58,8 +58,8 @@ struct State {
     shares: layout::Shares,
     /// The order of the tiles; windows on other virtual desktops or minimized keep their turn.
     order: Vec<Win>,
-    /// Out of the grid. With a size: it did not fit its tile, and goes back when dragged onto one that holds it.
-    floating: Vec<(HWND, Option<[i32; 2]>)>,
+    /// Out of the grid. With a `Win`: it did not fit its tile, and goes back when dragged onto one that holds it.
+    floating: Vec<(HWND, Option<Win>)>,
     /// The tile with the ring: the one last in front.
     framed: HWND,
 }
@@ -83,7 +83,7 @@ fn save() {
         gap: s.gap,
         ratio: s.ratio,
         ring: ringed(),
-        wins: s.order.iter().map(|o| {
+        wins: s.order.iter().chain(s.floating.iter().filter_map(|f| f.1.as_ref())).map(|o| {
             let r = o.before.rcNormalPosition;
             (o.w as isize, o.pid, o.before.showCmd, [r.left, r.top, r.right, r.bottom])
         }).collect(),
@@ -110,6 +110,14 @@ pub(crate) fn load() {
     RING.store(saved.ring, Relaxed);
 }
 
+/// WinRust Settings writes the choice into the file and asks the bar to read its options again.
+pub(crate) unsafe fn reload() {
+    let want = std::fs::read_to_string(file()).is_ok_and(|t| store::parse(&t).on);
+    if want != on() {
+        command(Command::Toggle as usize);
+    }
+}
+
 /// Is the ring around the tile in front wanted?
 pub(crate) fn ringed() -> bool {
     RING.load(Relaxed)
@@ -134,7 +142,7 @@ pub(crate) unsafe fn sync(open: &[HWND]) {
     // no borrow is held across a call that moves a window: that can run a window event, which lands here again
     STATE.with_borrow_mut(|s| {
         s.order.retain(|o| pid_of(o.w) == o.pid);
-        s.floating.retain(|&(w, _)| IsWindow(w) != 0);
+        s.floating.retain(|f| IsWindow(f.0) != 0);
         for o in &mut s.order {
             o.zoomed = IsZoomed(o.w) != 0;
             if o.zoomed {
@@ -165,7 +173,8 @@ pub(crate) unsafe fn sync(open: &[HWND]) {
         let places = targets(s, open);
         let moves: Vec<(HWND, Rect)> = places.into_iter().filter(|&(w, to)| {
             let Some(win) = s.order.iter_mut().find(|o| o.w == w) else { return false };
-            if win.sent == Some(to) {
+            // the one in the user's hand (a maximized window pulled off the top is restored mid-drag) waits for `dropped`
+            if w == held() || win.sent == Some(to) {
                 return false;
             }
             win.sent = Some(to);
@@ -180,7 +189,7 @@ pub(crate) unsafe fn sync(open: &[HWND]) {
     for (w, to) in moves {
         if Some(w) == opened { put_now(w, to) } else { put(w, to) }
     }
-    anim::ring(framed.filter(|_| ringed()).map(|w| (w, pal().accent)));
+    anim::ring(framed.filter(|&w| ringed() && w != held()).map(|w| (w, pal().accent)));
     if added {
         save();
     }
@@ -208,12 +217,12 @@ unsafe fn relay() {
 unsafe fn give_all_back() {
     let _aware = Aware::new();
     anim::ring(None);
-    let order = STATE.with_borrow_mut(|s| {
-        s.floating.clear();
+    let wins = STATE.with_borrow_mut(|s| {
         s.framed = null_mut();
-        std::mem::take(&mut s.order)
+        let too_big = std::mem::take(&mut s.floating).into_iter().filter_map(|f| f.1);
+        std::mem::take(&mut s.order).into_iter().chain(too_big).collect::<Vec<_>>()
     });
-    order.iter().for_each(|o| give_back(o.w, o.pid, o.before));
+    wins.iter().for_each(|o| give_back(o.w, o.pid, o.before));
 }
 
 /// Turns tiling off and returns every window it moved to where it was.
@@ -237,11 +246,13 @@ pub(crate) fn owns(w: HWND) -> bool {
     on() && STATE.with_borrow(|s| s.order.iter().any(|o| o.w == w))
 }
 
-/// The user took hold of a tile: it stops gliding and loses the ring until it is dropped.
+/// The user took hold of a window: it stops gliding, and a tile loses the ring, until `released`.
 pub(crate) fn grabbed(w: HWND) {
     anim::cancel(w);
     unsafe { actions::taken(w) };
-    anim::ring(None);
+    if owns(w) {
+        anim::ring(None);
+    }
 }
 
 /// Changes a setting, keeps it and lays everything out again.

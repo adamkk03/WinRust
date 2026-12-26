@@ -32,14 +32,16 @@ fn elevation_type() -> Option<TOKEN_ELEVATION_TYPE> {
 }
 
 // For a standard user "Highest" starts another standard instance, which would request the task again.
-fn can_elevate_via_task(kind: Option<TOKEN_ELEVATION_TYPE>) -> bool {
-    kind == Some(TokenElevationTypeLimited)
+// A filtered Full token can have the administrators group marked deny-only.
+fn can_elevate_via_task(kind: Option<TOKEN_ELEVATION_TYPE>, admin: bool) -> bool {
+    use winapi::um::winnt::TokenElevationTypeFull;
+    !admin && (kind == Some(TokenElevationTypeLimited) || kind == Some(TokenElevationTypeFull))
 }
 
 /// Запускает задачу `rtaskmgr` только для администратора с ограниченным токеном.
 pub fn run_elevated_task() -> bool {
     use std::os::windows::process::CommandExt;
-    if !can_elevate_via_task(elevation_type()) {
+    if !can_elevate_via_task(elevation_type(), is_admin()) {
         return false;
     }
     std::process::Command::new("schtasks").args(["/run", "/tn", "rtaskmgr"]).creation_flags(0x0800_0000).status().is_ok_and(|s| s.success())
@@ -50,6 +52,19 @@ pub fn relaunch_as_admin(args: &str) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let (verb, path, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(args));
     unsafe { winapi::um::shellapi::ShellExecuteW(null_mut(), verb.as_ptr(), path.as_ptr(), params.as_ptr(), std::ptr::null(), 1) as usize > 32 }
+}
+
+/// The Properties window of a file.
+pub fn properties(path: &str) {
+    use winapi::um::{shellapi::{SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW}, winuser::SW_SHOW};
+    let (verb, file) = (wide("properties"), wide(path));
+    unsafe {
+        let mut i: SHELLEXECUTEINFOW = std::mem::zeroed();
+        i.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        i.fMask = SEE_MASK_INVOKEIDLIST;
+        (i.lpVerb, i.lpFile, i.nShow) = (verb.as_ptr(), file.as_ptr(), SW_SHOW);
+        ShellExecuteExW(&mut i);
+    }
 }
 
 // ---------- системный диспетчер задач ----------
@@ -207,12 +222,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_limited_split_token_can_use_the_highest_task() {
+    fn split_tokens_without_effective_admin_can_use_the_highest_task() {
         use winapi::um::winnt::{TokenElevationTypeDefault, TokenElevationTypeFull};
-        assert!(!can_elevate_via_task(Some(TokenElevationTypeDefault)));
-        assert!(!can_elevate_via_task(Some(TokenElevationTypeFull)));
-        assert!(!can_elevate_via_task(None));
-        assert!(can_elevate_via_task(Some(TokenElevationTypeLimited)));
+        assert!(!can_elevate_via_task(Some(TokenElevationTypeDefault), false));
+        assert!(!can_elevate_via_task(Some(TokenElevationTypeFull), true));
+        assert!(can_elevate_via_task(Some(TokenElevationTypeFull), false));
+        assert!(!can_elevate_via_task(None, false));
+        assert!(can_elevate_via_task(Some(TokenElevationTypeLimited), false));
     }
 
     #[test]

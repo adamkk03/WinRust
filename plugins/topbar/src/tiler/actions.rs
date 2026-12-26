@@ -28,7 +28,7 @@ unsafe fn landing(w: HWND) -> Option<(HWND, Rect)> {
     if !on() {
         return None;
     }
-    let too_big = STATE.with_borrow(|s| s.floating.iter().find(|f| f.0 == w).and_then(|f| f.1));
+    let too_big = STATE.with_borrow(|s| s.floating.iter().find(|f| f.0 == w).and_then(|f| f.1.as_ref()).map(|o| o.min));
     if !owns(w) && too_big.is_none() {
         return None; // never tiled, or floated on purpose
     }
@@ -37,6 +37,9 @@ unsafe fn landing(w: HWND) -> Option<(HWND, Rect)> {
 
 /// Where the dragged window would land if let go now.
 pub(crate) unsafe fn under_pointer(w: HWND) -> Option<RECT> {
+    if !on() {
+        return None;
+    }
     let _aware = Aware::new();
     landing(w).map(|(_, [left, top, right, bottom])| RECT { left, top, right, bottom })
 }
@@ -45,28 +48,28 @@ pub(crate) unsafe fn under_pointer(w: HWND) -> Option<RECT> {
 pub(crate) unsafe fn adopt(w: HWND) -> bool {
     let _aware = Aware::new();
     let Some((other, _)) = landing(w) else { return false };
-    let too_big = STATE.with_borrow(|s| s.floating.iter().find(|f| f.0 == w).and_then(|f| f.1));
-    let mut before = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..zeroed() };
-    if GetWindowPlacement(w, &mut before) == 0 {
-        return false;
-    }
     let out = STATE.with_borrow_mut(|s| {
         let i = s.order.iter().position(|o| o.w == other)?;
-        s.floating.retain(|f| f.0 != w);
-        s.floating.push((other, Some([0, 0])));
-        let min = too_big.unwrap_or_default();
-        Some(std::mem::replace(&mut s.order[i], Win { w, pid: pid_of(w), before, sent: None, zoomed: false, min }))
+        let at = s.floating.iter().position(|f| f.0 == w && f.1.is_some())?;
+        let win = s.floating.swap_remove(at).1?;
+        let out = std::mem::replace(&mut s.order[i], Win { sent: None, ..win });
+        let back = (out.w, out.pid, out.before);
+        s.floating.push((other, Some(Win { min: [0, 0], ..out })));
+        Some(back)
     });
-    let Some(out) = out else { return false };
-    give_back(out.w, out.pid, out.before);
+    let Some((other, pid, before)) = out else { return false };
+    give_back(other, pid, before);
     save();
     relay();
     true
 }
 
 thread_local! {
-    /// The dragged tile's size when it was taken, and when its neighbours last followed it.
+    /// The dragged window's size when it was taken (zeros: it was maximized, so this can only be a move), and when its
+    /// neighbours last followed it.
     static GRAB: Cell<((i32, i32), u64)> = const { Cell::new(((0, 0), 0)) };
+    /// The window being dragged right now, tile or not.
+    static HELD: Cell<HWND> = const { Cell::new(null_mut()) };
 }
 
 /// How often the neighbours of a tile being resized are resized with it: each one has to lay itself out again.
@@ -80,7 +83,17 @@ unsafe fn size(w: HWND) -> (i32, i32) {
 
 pub(super) unsafe fn taken(w: HWND) {
     let _aware = Aware::new();
-    GRAB.set((size(w), 0));
+    GRAB.set((if IsZoomed(w) != 0 { (0, 0) } else { size(w) }, 0));
+    HELD.set(w);
+}
+
+pub(super) fn held() -> HWND {
+    HELD.get()
+}
+
+/// The drag is over, wherever the window ended up.
+pub(crate) fn released() {
+    HELD.set(null_mut());
 }
 
 /// Takes over the splits a resize of `w` has moved and returns where the tiles now go.
@@ -110,7 +123,7 @@ pub(crate) unsafe fn follow(w: HWND) -> bool {
     }
     let _aware = Aware::new();
     let (grabbed, last) = GRAB.get();
-    if size(w) == grabbed {
+    if grabbed == (0, 0) || size(w) == grabbed {
         return false;
     }
     let now = GetTickCount64();
@@ -136,7 +149,7 @@ pub(crate) unsafe fn follow(w: HWND) -> bool {
 /// a resized one takes the splits it touches with it, and its neighbours follow.
 pub(crate) unsafe fn dropped(w: HWND, moved: bool) {
     let _aware = Aware::new();
-    if moved {
+    if moved || GRAB.get().0 == (0, 0) {
         if let Some((other, _)) = under(w) {
             swap(w, other);
         }
@@ -188,7 +201,9 @@ pub(super) unsafe fn toggle_float() {
     let w = GetForegroundWindow();
     let tiled = STATE.with_borrow_mut(|s| {
         if let Some(i) = s.floating.iter().position(|f| f.0 == w) {
-            s.floating.swap_remove(i);
+            if let Some(win) = s.floating.swap_remove(i).1 {
+                s.order.push(Win { sent: None, min: [0, 0], ..win });
+            }
             return None;
         }
         let i = s.order.iter().position(|o| o.w == w)?;
@@ -205,6 +220,10 @@ pub(super) unsafe fn toggle_float() {
 /// Shortly after windows were moved: sends again the ones that did not go. One that stayed bigger than its tile has a
 /// minimum size: the grid is laid out again with room for it, and only if there is no such room does it leave the grid.
 pub(crate) unsafe fn settle() {
+    if !held().is_null() {
+        SetTimer(BAR.load(Relaxed) as HWND, SETTLE_TIMER, 500, None); // not out of the user's hand: look again later
+        return;
+    }
     let _aware = Aware::new();
     let sent: Vec<(HWND, Rect)> = STATE.with_borrow(|s| s.order.iter().filter_map(|o| Some((o.w, o.sent?))).collect());
     let mut learned = false;
@@ -243,8 +262,9 @@ unsafe fn float_one_that_cannot_fit(open: &[HWND]) -> bool {
     let out = STATE.with_borrow_mut(|s| {
         let i = s.order.iter().rposition(|o| places.iter().any(|&(w, tile)| w == o.w && !holds(tile, o.min)))?;
         let o = s.order.remove(i);
-        s.floating.push((o.w, Some(o.min)));
-        Some((o.w, s.floating.len() as i32))
+        let w = o.w;
+        s.floating.push((w, Some(o)));
+        Some((w, s.floating.len() as i32))
     });
     let Some((w, nth)) = out else { return false };
     if let Some((_, work, _)) = monitor(w) {

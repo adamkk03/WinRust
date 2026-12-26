@@ -9,6 +9,7 @@ pub(crate) unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
     if TIP_OSD.get().is_some() {
         match msg {
             WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
+            WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
             WM_ERASEBKGND => return 1,
             _ => {}
         }
@@ -22,7 +23,8 @@ pub(crate) unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 let mut p: POINT = zeroed();
                 GetCursorPos(&mut p);
                 ScreenToClient(hwnd, &mut p);
-                SetCursor(LoadCursorW(null_mut(), if notice_btn_at(p.x, p.y).is_some() { IDC_ARROW } else { IDC_HAND }));
+                let can_click_body = !matches!(shot::notice_auto(), Some((_, false)));
+                SetCursor(LoadCursorW(null_mut(), if notice_btn_at(p.x, p.y).is_some() || !can_click_body { IDC_ARROW } else { IDC_HAND }));
                 return 1;
             }
             WM_LBUTTONUP => {

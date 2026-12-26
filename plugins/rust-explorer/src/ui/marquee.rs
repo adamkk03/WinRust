@@ -192,15 +192,15 @@ pub(crate) unsafe fn move_margin_drag(h: HWND, pt: POINT) {
     let (n, hdrs) = ST.with(|c| c.try_borrow().map_or((0, vec![]), |s| (s.rows.len(), s.rows.iter().map(|r| r.hdr).collect::<Vec<_>>())));
     let mut wanted = vec![false; n];
     if n > 0 && grid_view(h) {
-        let sp = SendMessageW(h, LVM_GETITEMSPACING, (viewmode::small() && !showing_drives()) as usize, 0) as u32;
+        let sp = SendMessageW(h, LVM_GETITEMSPACING, (viewmode::compact_icon() && !showing_drives()) as usize, 0) as u32;
         let (cx, cy) = ((sp & 0xFFFF) as i32, ((sp >> 16) & 0xFFFF) as i32);
         let mut r0 = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
         if cx > 0 && cy > 0 && SendMessageW(h, LVM_GETITEMRECT, 0, &mut r0 as *mut _ as isize) != 0 {
-            let cols = ((cr.right / cx).max(1)) as usize;
+            let (is_list, span) = { let l = SendMessageW(h, LVM_GETVIEW, 0, 0) == LV_VIEW_LIST as isize; (l, (if l { cr.bottom / cy } else { cr.right / cx }).max(1) as usize) };
             let slack = sc(8); // a card can sit a few pixels past its cell
             for i in 0..n {
                 if hdrs.get(i).copied().unwrap_or(false) { continue; }
-                let (col, row) = (i % cols, i / cols);
+                let (col, row) = if is_list { (i / span, i % span) } else { (i % span, i / span) };
                 let cell = rc(r0.left + col as i32 * cx, r0.top + row as i32 * cy, r0.left + (col as i32 + 1) * cx, r0.top + (row as i32 + 1) * cy);
                 if cell.right < new_r.left - slack || cell.left > new_r.right + slack || cell.bottom < new_r.top - slack || cell.top > new_r.bottom + slack { continue; }
                 let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
@@ -308,29 +308,29 @@ pub(crate) unsafe fn finish_margin_drag(h: HWND, release: bool, pt: Option<POINT
 /// Paints the drag box above the list: a translucent accent fill (the rows stay visible) and a crisp 1 px border,
 /// clipped to `clip`.
 pub(crate) unsafe fn draw_marquee(dc: HDC, clip: RECT, mut mr: RECT) {
-    if mr.right == mr.left && mr.bottom > mr.top { mr.right += 1; } // a straight vertical drag still shows a 1 px box
-    if mr.bottom == mr.top && mr.right > mr.left { mr.bottom += 1; }
-    if mr.right <= mr.left || mr.bottom <= mr.top { return; }
-    if mr.right <= clip.left || mr.left >= clip.right || mr.bottom <= clip.top || mr.top >= clip.bottom { return; }
+    if mr.right == mr.left && mr.bottom > mr.top { mr.right += 1; } else if mr.bottom == mr.top && mr.right > mr.left { mr.bottom += 1; }
+    if mr.right <= mr.left || mr.bottom <= mr.top || mr.right <= clip.left || mr.left >= clip.right || mr.bottom <= clip.top || mr.top >= clip.bottom { return; }
     let saved = SaveDC(dc);
     IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
     let (w, h) = (mr.right - mr.left, mr.bottom - mr.top);
-    let mdc = CreateCompatibleDC(dc);
-    let bmp = CreateCompatibleBitmap(dc, w, h);
-    let old = SelectObject(mdc, bmp);
-    let b = CreateSolidBrush(pal().accent);
-    FillRect(mdc, &rc(0, 0, w, h), b);
-    DeleteObject(b);
-    let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 30, AlphaFormat: 0 };
-    AlphaBlend(dc, mr.left, mr.top, w, h, mdc, 0, 0, w, h, bf);
-    SelectObject(mdc, old);
-    DeleteObject(bmp);
-    DeleteDC(mdc);
-    let line = mix(pal().accent, pal().text, 0.12);
-    let t = sc(1).max(1);
-    fill(dc, rc(mr.left, mr.top, mr.right, mr.top + t), line, 0);
-    fill(dc, rc(mr.left, mr.bottom - t, mr.right, mr.bottom), line, 0);
-    fill(dc, rc(mr.left, mr.top, mr.left + t, mr.bottom), line, 0);
-    fill(dc, rc(mr.right - t, mr.top, mr.right, mr.bottom), line, 0);
+    struct PixelDc(Cell<(isize, isize, u32)>);
+    impl Drop for PixelDc { fn drop(&mut self) { let (d, b, _) = self.0.get(); unsafe {
+        if d != 0 { DeleteDC(d as HDC); }
+        if b != 0 { DeleteObject(b as _); }
+    } } }
+    thread_local! { static PIXEL: PixelDc = const { PixelDc(Cell::new((0, 0, u32::MAX))) }; }
+    let (accent, (mut mdc, mut bmp, col)) = (pal().accent, PIXEL.with(|p| p.0.get()));
+    if mdc == 0 || bmp == 0 {
+        (mdc, bmp) = (CreateCompatibleDC(dc) as isize, CreateCompatibleBitmap(dc, 1, 1) as isize);
+        if mdc != 0 && bmp != 0 { SelectObject(mdc as HDC, bmp as _); PIXEL.with(|p| p.0.set((mdc, bmp, u32::MAX))); }
+        else { if mdc != 0 { DeleteDC(mdc as HDC); } else if bmp != 0 { DeleteObject(bmp as _); } (mdc, bmp) = (0, 0); }
+    }
+    if mdc != 0 && bmp != 0 {
+        if col != accent { fill_rect_solid(mdc as HDC, &rc(0, 0, 1, 1), accent); PIXEL.with(|p| p.0.set((mdc, bmp, accent))); }
+        AlphaBlend(dc, mr.left, mr.top, w, h, mdc as HDC, 0, 0, 1, 1, BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 30, AlphaFormat: 0 });
+    }
+    let (line, t) = (mix(pal().accent, pal().text, 0.12), sc(1).max(1));
+    fill(dc, rc(mr.left, mr.top, mr.right, mr.top + t), line, 0); fill(dc, rc(mr.left, mr.bottom - t, mr.right, mr.bottom), line, 0);
+    fill(dc, rc(mr.left, mr.top, mr.left + t, mr.bottom), line, 0); fill(dc, rc(mr.right - t, mr.top, mr.right, mr.bottom), line, 0);
     RestoreDC(dc, saved);
 }
