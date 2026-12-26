@@ -1,25 +1,18 @@
 use super::*;
 /// Draws the power buttons; `cell(start, len)` is the button's rectangle along the bar.
 pub(crate) unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
-    let pill = cell(l.power.0, l.power.1 - l.power.0);
     let button_font = if mac_dock() { f_glyph } else { navigation_font(cell(0, sc(32)), f_glyph) };
-    if style().glass() {
-        // the Oxid bar is glass: a solid pill hides the blur, so use the same soft hover wash as the other dock buttons (#1074)
-        SelectObject(dc, button_font);
-        for (i, &k) in power_keys().iter().enumerate() {
-            let rc = cell(l.power.0 + i as i32 * sc(32), sc(32));
-            let lit = hv(k, hot == k) * 0.1 + press_t(k) * 0.07;
-            crate::mac::wash(dc, rc, lit, sc(8));
-            text(dc, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", POW_H => hibernate_glyph(), _ => "\u{E765}" }, rc, pal().text, DT_CENTER);
-        }
-        SelectObject(dc, f_glyph);
-        return;
-    }
-    fill(dc, pill, mix(pal().bg, pal().hover, 0.6), sc(8));
     SelectObject(dc, button_font);
     for (i, &k) in power_keys().iter().enumerate() {
         let rc = cell(l.power.0 + i as i32 * sc(32), sc(32));
-        glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.6), mix(pal().hover, pal().accent, 0.35), sc(8));
+        if style().glass() {
+            // the Oxid bar is glass: a solid pill hides the blur, so use the same soft hover wash as the other dock buttons (#1074)
+            let lit = hv(k, hot == k) * 0.1 + press_t(k) * 0.07;
+            crate::mac::wash(dc, rc, lit, sc(8));
+        } else {
+            // No resting pill: every other bar button stays clear at rest, so translucent bars never show an opaque backdrop or dark AA corners (#2637).
+            glow(dc, k, hot == k, rc, pal().bg, mix(pal().hover, pal().accent, 0.35), sc(8));
+        }
         text(dc, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", POW_H => hibernate_glyph(), _ => "\u{E765}" }, rc, pal().text, DT_CENTER);
     }
     SelectObject(dc, f_glyph);
@@ -67,8 +60,13 @@ fn lead_row(search: usize, taskview: bool, trash: bool) -> &'static [i32] {
 /// Each caller restores the original font before the next lookup.
 unsafe fn navigation_font(cell: RECT, fallback: HFONT) -> HFONT {
     let Some(px) = crate::paint::navigation_px(cell) else { return fallback };
+    symbol_font(px, fallback)
+}
+
+/// The icon font at `px` device pixels, or `fallback`.
+pub(crate) unsafe fn symbol_font(px: i32, fallback: HFONT) -> HFONT {
     thread_local! {
-        static NAV_FONTS: Cell<[(u64, HFONT); 3]> = const { Cell::new([(0, null_mut()); 3]) };
+        static NAV_FONTS: Cell<[(u64, HFONT); 4]> = const { Cell::new([(0, null_mut()); 4]) };
     }
     let face = winrust_common::style::icon_face();
     let key = key_of((px, face));
@@ -76,8 +74,8 @@ unsafe fn navigation_font(cell: RECT, fallback: HFONT) -> HFONT {
     if let Some((_, font)) = cache.iter().find(|(k, _)| *k == key) { return *font; }
     let font = CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr());
     if font.is_null() { return fallback; }
-    let [first, second, (_, old)] = cache;
-    NAV_FONTS.set([(key, font), first, second]);
+    let [first, second, third, (_, old)] = cache;
+    NAV_FONTS.set([(key, font), first, second, third]);
     if !old.is_null() { DeleteObject(old); }
     font
 }
@@ -114,7 +112,7 @@ pub(crate) unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, c
             let at = RECT { left: rc.left + sc(38), right: rc.right - sc(8), ..rc };
             match fly::typed().filter(|q| !q.is_empty()) {
                 Some(q) => text(dc, &pill_text(&q), at, pal().text, DT_LEFT),
-                None => text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", de: "Suche", fr: "Recherche", tr: "Ara", tw: "搜尋", ko: "검색", uk: "Пошук"), at, pal().dim, DT_LEFT),
+                None => text(dc, t!("Поиск", "Search", ar: "البحث", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", de: "Suche", fr: "Recherche", tr: "Ara", tw: "搜尋", ko: "검색", uk: "Пошук"), at, pal().dim, DT_LEFT),
             }
             SelectObject(dc, f_glyph);
             continue;

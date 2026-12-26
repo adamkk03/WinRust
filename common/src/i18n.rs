@@ -21,6 +21,9 @@ pub enum Lang {
     ZhTw,
     Ko,
     Uk,
+    /// Arabic: texts without `ar:` show the English one. The UI layout is still left-to-right;
+    /// full RTL mirroring is a separate change.
+    Ar,
 }
 
 impl Lang {
@@ -40,6 +43,7 @@ impl Lang {
             Lang::Es => "Español",
             Lang::Ko => "한국어",
             Lang::Uk => "Українська",
+            Lang::Ar => "العربية",
         }
     }
     /// The language after this one: the switch button goes round them.
@@ -57,13 +61,14 @@ impl Lang {
             Lang::Tr => Lang::ZhTw,
             Lang::ZhTw => Lang::Ko,
             Lang::Ko => Lang::Uk,
-            Lang::Uk => Lang::En,
+            Lang::Uk => Lang::Ar,
+            Lang::Ar => Lang::En,
         }
     }
     fn code(self) -> &'static str {
-        ["en", "ru", "ja", "pt", "zh", "cs", "es", "de", "fr", "tr", "zh-TW", "ko", "uk"][self as usize]
+        ["en", "ru", "ja", "pt", "zh", "cs", "es", "de", "fr", "tr", "zh-TW", "ko", "uk", "ar"][self as usize]
     }
-    /// The language of a code or a lang.txt line (`en`, `ru`, `ja`, `pt`, `zh`, `uk`; `zh-CN` and `zh_CN` work too).
+    /// The language of a code or a lang.txt line (`en`, `ru`, `ja`, `pt`, `zh`, `uk`, `ar`; `zh-CN`, `zh_CN`, `ar-SA`, and `ar_SA` work too).
     pub fn parse(s: &str) -> Lang {
         let s = s.strip_prefix('\u{feff}').unwrap_or(s).trim().to_ascii_lowercase().replace('_', "-");
         if ["zh-tw", "zh-hk", "zh-mo", "zh-hant"].iter().any(|p| s.starts_with(p)) {
@@ -81,6 +86,7 @@ impl Lang {
             Some("es") => Lang::Es,
             Some("ko") => Lang::Ko,
             Some("uk") => Lang::Uk,
+            Some("ar") => Lang::Ar,
             _ => Lang::En,
         }
     }
@@ -118,6 +124,7 @@ pub fn lang() -> Lang {
         10 => Lang::ZhTw,
         11 => Lang::Ko,
         12 => Lang::Uk,
+        13 => Lang::Ar,
         _ => {
             let l = file().and_then(|f| std::fs::read_to_string(f).ok()).map_or_else(system_lang, |s| Lang::parse(&s));
             LANG.store(l as u8, Relaxed);
@@ -148,6 +155,7 @@ fn lang_of_langid(id: u16) -> Lang {
         0x0A => Lang::Es,
         0x12 => Lang::Ko,
         0x22 => Lang::Uk,
+        0x01 => Lang::Ar,
         _ => Lang::En,
     }
 }
@@ -180,6 +188,22 @@ pub fn set_lang(l: Lang) -> bool {
     ok
 }
 
+/// The bytes a console child (reg.exe, sc.exe, taskkill, PowerShell) writes to a pipe carry its console's code page —
+/// the OEM one — not UTF-8, whatever `utf8_console` set for a window: `from_utf8_lossy` turns a Chinese or Russian
+/// error into noise (#1285). Decode with the code page the child actually used.
+pub fn oem_to_utf8(bytes: &[u8]) -> String {
+    codepage_to_utf8(bytes, windows_sys::Win32::Globalization::CP_OEMCP)
+}
+
+fn codepage_to_utf8(bytes: &[u8], page: u32) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut wide = vec![0u16; bytes.len()]; // one unit per byte at most
+    let n = unsafe { windows_sys::Win32::Globalization::MultiByteToWideChar(page, 0, bytes.as_ptr(), bytes.len() as i32, wide.as_mut_ptr(), wide.len() as i32) };
+    String::from_utf16_lossy(&wide[..n.max(0) as usize])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +233,22 @@ mod tests {
         assert_eq!(lang_of_langid(0x0C04), Lang::ZhTw); // zh-HK
         assert_eq!(lang_of_langid(0x0412), Lang::Ko); // ko-KR
         assert_eq!(lang_of_langid(0x0422), Lang::Uk); // uk-UA
+        assert_eq!(lang_of_langid(0x0401), Lang::Ar); // ar-SA
+    }
+
+    #[test]
+    fn oem_decode_keeps_ascii_and_empty_intact() {
+        assert_eq!(oem_to_utf8(b""), "");
+        assert_eq!(oem_to_utf8(b"reg add HKLM\\SOFTWARE\\X OK"), "reg add HKLM\\SOFTWARE\\X OK");
+    }
+
+    #[test]
+    fn codepage_decode_reads_the_errors_a_console_child_writes() {
+        // "错误: 拒绝访问。" in GBK: what reg.exe pipes on a Chinese Windows when an IFEO write is refused (#1285)
+        let gbk: [u8; 16] = [180, 237, 206, 243, 58, 32, 190, 220, 190, 248, 183, 195, 206, 202, 161, 163];
+        assert_eq!(codepage_to_utf8(&gbk, 936), "错误: 拒绝访问。");
+        // "Отказано в доступе" in windows-1251: the same refusal on a Russian system
+        let ru: [u8; 18] = [206, 242, 234, 224, 231, 224, 237, 238, 32, 226, 32, 228, 238, 241, 242, 243, 239, 229];
+        assert_eq!(codepage_to_utf8(&ru, 1251), "Отказано в доступе");
     }
 }
