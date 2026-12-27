@@ -60,12 +60,13 @@ foreach ($v in @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
     Remove-Item "Env:$v" -ErrorAction SilentlyContinue
 }
 
-$MainRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-$ConfigPath = Join-Path $PSScriptRoot 'modules.json'
-$GitCommonDir = (& git -C $MainRoot rev-parse --git-common-dir).Trim()
+$ScriptRepo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+$GitCommonDir = (& git -C $ScriptRepo rev-parse --git-common-dir).Trim()
 if (-not [IO.Path]::IsPathRooted($GitCommonDir)) {
-    $GitCommonDir = [IO.Path]::GetFullPath((Join-Path $MainRoot $GitCommonDir))
+    $GitCommonDir = [IO.Path]::GetFullPath((Join-Path $ScriptRepo $GitCommonDir))
 }
+$MainRoot = Split-Path $GitCommonDir -Parent
+$ConfigPath = Join-Path $MainRoot 'project\sync\modules.json'
 $LockPath = Join-Path $GitCommonDir 'winrust-sync.lock'
 $StatePath = Join-Path $GitCommonDir 'winrust-sync-state.json'
 $HooksDir = Join-Path $GitCommonDir 'hooks'
