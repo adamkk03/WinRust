@@ -13,6 +13,7 @@
 #   project\sync\sync.ps1 update-module <module> [-Fetch] [-Rebase] [-NoSync]
 #   project\sync\sync.ps1 update-all [-Fetch] [-Rebase] [-NoSync]
 #   project\sync\sync.ps1 add-module <name> [-Branch <branch>] [-Plugins p1,p2] [-Description <text>] [-Disabled] [-CreateBranch]
+#   project\sync\sync.ps1 delete-module <name> [-Force] [-KeepBranch] [-NoSync]
 #   project\sync\sync.ps1 enable <module>
 #   project\sync\sync.ps1 disable <module>
 #   project\sync\sync.ps1 check
@@ -27,7 +28,7 @@ param(
     [Parameter(Position = 0)]
     [ValidateSet(
         'status', 'doctor', 'sync', 'worktrees', 'worktree', 'remove-worktree',
-        'update-module', 'update-all', 'add-module', 'enable', 'disable',
+        'update-module', 'update-all', 'add-module', 'delete-module', 'enable', 'disable',
         'check', 'build', 'build-devtools', 'install', 'install-hooks', 'uninstall-hooks'
     )]
     [string]$Command = 'status',
@@ -40,6 +41,9 @@ param(
     [string]$Description = '',
     [switch]$Disabled,
     [switch]$CreateBranch,
+    [switch]$Force,
+    [switch]$KeepBranch,
+    [switch]$InteractiveConflict,
     [switch]$Fetch,
     [switch]$Check,
     [switch]$Build,
@@ -176,7 +180,12 @@ function Ensure-LocalBranch([string]$BranchName) {
 }
 
 function Get-EnabledModules($cfg) {
-    return @($cfg.modules | Where-Object { $_.enabled })
+    # Always order the `project` workspace module first so sync tooling stays present
+    # even if a later feature module hits a conflict.
+    $enabled = @($cfg.modules | Where-Object { $_.enabled })
+    $proj = @($enabled | Where-Object { $_.name -eq 'project' -or $_.branch -eq 'project' })
+    $rest = @($enabled | Where-Object { $_.name -ne 'project' -and $_.branch -ne 'project' })
+    return @($proj + $rest)
 }
 
 function Get-AffectedPlugins($cfg) {
@@ -220,9 +229,9 @@ function Predict-Conflicts([string]$TargetRef, [string]$SourceRef) {
 }
 
 function Do-Fetch($cfg) {
-    Say "[sync] Fetching upstream and origin..."
-    Invoke-Git $MainRoot @('fetch', 'upstream') | Out-Null
-    Invoke-Git $MainRoot @('fetch', 'origin') | Out-Null
+    Say "[sync] Fetching upstream and origin (with --prune)..."
+    Invoke-Git $MainRoot @('fetch', '--prune', 'upstream') | Out-Null
+    Invoke-Git $MainRoot @('fetch', '--prune', 'origin') | Out-Null
     $baseSha = Get-RefSha $cfg.baseRef
     if ($baseSha) {
         $wtMap = Get-WorktreeMap
@@ -295,6 +304,8 @@ function Collect-StatusSnapshot($cfg, [switch]$IncludeConflicts) {
             if ($c -match '^(\d+)\s+(\d+)$') { $behindBase = [int]$matches[1]; $aheadBase = [int]$matches[2] }
         }
         $hasOrigin = $null -ne (Get-RefSha "refs/remotes/origin/$($m.branch)")
+        $trackedRemote = (Invoke-Git $MainRoot @('config', '--get', "branch.$($m.branch).remote") -AllowFail).Text
+        $remoteGone = (-not $hasOrigin) -and ($trackedRemote -eq 'origin')
         $behindOrig = 0; $aheadOrig = 0
         if ($sha -and $hasOrigin) {
             $co = (Invoke-Git $MainRoot @('rev-list', '--left-right', '--count', "origin/$($m.branch)...$($m.branch)") -AllowFail).Text
@@ -310,6 +321,9 @@ function Collect-StatusSnapshot($cfg, [switch]$IncludeConflicts) {
         $conflictsBase = @()
         if ($IncludeConflicts -and $sha -and $behindBase -gt 0 -and $aheadBase -gt 0) {
             $conflictsBase = @(Predict-Conflicts $cfg.baseRef $m.branch)
+        }
+        if ($remoteGone) {
+            $warnings.Add("Module '$($m.name)' remote branch origin/$($m.branch) was deleted (PR merged?). Run delete-module $($m.name) -Force to clean up locally.")
         }
         if ($m.enabled) {
             if ($behindBase -gt 0) { $warnings.Add("Module '$($m.name)' is $behindBase commit(s) behind $($cfg.baseRef).") }
@@ -327,6 +341,7 @@ function Collect-StatusSnapshot($cfg, [switch]$IncludeConflicts) {
             behindBase    = $behindBase
             aheadBase     = $aheadBase
             hasOrigin     = $hasOrigin
+            remoteGone    = $remoteGone
             behindOrigin  = $behindOrig
             aheadOrigin   = $aheadOrig
             inSynced      = $inSynced
@@ -522,16 +537,21 @@ function Do-Sync {
 
             if ($conflictModule) {
                 if ($FromHook) {
-                    Write-Host "[winrust-sync] Conflict merging '$($conflictModule.branch)' into '$($cfg.syncedBranch)' ($($conflictFiles -join ', ')); left working tree untouched. Run 'project\sync\sync.ps1 sync' to resolve."
+                    Write-Host "[winrust-sync] Conflict merging '$($conflictModule.branch)' into '$($cfg.syncedBranch)' ($($conflictFiles -join ', ')); left working tree untouched. Resolve in the module worktree and re-sync."
                     return
                 }
-                # Interactive fallback: check out partial chain and run working-tree merge for rerere resolution
-                Invoke-Git $MainRoot @('checkout', '-B', $cfg.syncedBranch, $curCommit) | Out-Null
-                Invoke-Git $MainRoot @('merge', '--no-ff', '--no-edit', '-m', "sync: merge $($conflictModule.branch) into $($cfg.syncedBranch)", $conflictModule.branch) -AllowFail | Out-Null
+                if ($InteractiveConflict) {
+                    Invoke-Git $MainRoot @('checkout', '-B', $cfg.syncedBranch, $curCommit) | Out-Null
+                    Invoke-Git $MainRoot @('merge', '--no-ff', '--no-edit', '-m', "sync: merge $($conflictModule.branch) into $($cfg.syncedBranch)", $conflictModule.branch) -AllowFail | Out-Null
+                }
                 Write-Host ""
                 Write-Host "[sync] MERGE CONFLICT while merging '$($conflictModule.branch)' into '$($cfg.syncedBranch)':" -ForegroundColor Red
                 foreach ($f in $conflictFiles) { Write-Host "  - $f" -ForegroundColor Red }
-                Write-Host "Resolve the conflict, run 'git commit', and re-run 'project\sync\sync.ps1 sync' (git rerere remembers your resolution)." -ForegroundColor Yellow
+                if ($InteractiveConflict) {
+                    Write-Host "Conflict checked out in $MainRoot. Resolve, run 'git commit', and re-run sync." -ForegroundColor Yellow
+                } else {
+                    Write-Host "Left '$($cfg.syncedBranch)' untouched (non-destructive). Update/resolve '$($conflictModule.branch)' in its worktree or disable it, then re-sync." -ForegroundColor Yellow
+                }
                 exit 1
             }
 
@@ -814,6 +834,46 @@ function Do-AddModule {
     Say "[add-module] Registered '$Target' (branch: $br, enabled: $($entry.enabled))."
 }
 
+function Do-DeleteModule {
+    if (-not $Target) { throw "Specify a module name: sync.ps1 delete-module <name> [-Force] [-KeepBranch]" }
+    $cfg = Load-Config
+    $m = $cfg.modules | Where-Object { $_.name -eq $Target -or $_.branch -eq $Target } | Select-Object -First 1
+    if (-not $m) { throw "Unknown module '$Target'." }
+    if ($m.name -eq 'project' -or $m.branch -eq 'project') {
+        throw "Refusing to delete the core 'project' workspace module."
+    }
+    $wasEnabled = [bool]$m.enabled
+    $br = $m.branch
+
+    # 1. Remove worktree if present
+    $wtMap = Get-WorktreeMap
+    if ($wtMap.ContainsKey($br)) {
+        $wtPath = $wtMap[$br]
+        if ($wtPath -eq $MainRoot) {
+            throw "Refusing to remove main checkout (branch '$br' is checked out in $MainRoot)."
+        }
+        Say "[delete-module] Removing worktree $wtPath..."
+        $rmArgs = if ($Force) { @('worktree', 'remove', '--force', $wtPath) } else { @('worktree', 'remove', $wtPath) }
+        Invoke-Git $MainRoot $rmArgs | Out-Null
+    }
+
+    # 2. Delete local branch unless -KeepBranch
+    if (-not $KeepBranch -and (Get-RefSha "refs/heads/$br")) {
+        $flag = if ($Force) { '-D' } else { '-d' }
+        Say "[delete-module] Deleting local branch '$br' (git branch $flag)..."
+        Invoke-Git $MainRoot @('branch', $flag, $br) | Out-Null
+    }
+
+    # 3. Remove from modules.json
+    $cfg.modules = @($cfg.modules | Where-Object { $_.name -ne $m.name })
+    Save-Config $cfg
+    Say "[delete-module] Removed '$($m.name)' from modules.json."
+
+    if ($wasEnabled -and -not $NoSync) {
+        Do-Sync
+    }
+}
+
 function Do-ToggleModule([bool]$Enable) {
     if (-not $Target) { throw "Specify a module name." }
     $cfg = Load-Config
@@ -892,6 +952,7 @@ switch ($Command) {
     'update-module'   { Do-UpdateModule }
     'update-all'      { Do-UpdateAll }
     'add-module'      { Do-AddModule }
+    'delete-module'   { Do-DeleteModule }
     'enable'          { Do-ToggleModule $true }
     'disable'         { Do-ToggleModule $false }
     'check'           { Do-Check }

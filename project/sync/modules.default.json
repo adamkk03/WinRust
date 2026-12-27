@@ -1,64 +1,49 @@
 {
-    "baseRef":  "upstream/main",
-    "mainBranch":  "main",
-    "syncedBranch":  "synced-main",
-    "worktreesRoot":  "C:\\Users\\Admin\\Desktop\\WinRust-modules",
-    "autoSync":  true,
-    "modules":  [
-                    {
-                        "name":  "icon-scroll-fix",
-                        "branch":  "icon-scroll-fix",
-                        "enabled":  true,
-                        "plugins":  [
-                                        "topbar",
-                                        "rust-settings"
-                                    ],
-                        "description":  "Wheel-over-button Minimize / Original mode (PR #3480)"
-                    },
-                    {
-                        "name":  "volume-control-fix",
-                        "branch":  "volume-control-fix",
-                        "enabled":  true,
-                        "plugins":  [
-                                        "topbar"
-                                    ],
-                        "description":  "Built-in Volume Mixer flyout replacing legacy SndVol.exe (PR #2946)"
-                    },
-                    {
-                        "name":  "taskbar-search-taskview-icons",
-                        "branch":  "taskbar-search-taskview-icons",
-                        "enabled":  true,
-                        "plugins":  [
-                                        "topbar"
-                                    ],
-                        "description":  "Crisp vector Search and Task View icons on the taskbar"
-                    },
-                    {
-                        "name":  "border-fx",
-                        "branch":  "border-fx",
-                        "enabled":  false,
-                        "plugins":  [
-
-                                    ],
-                        "description":  "BorderFX window border/glass overlay plugin (optional)"
-                    },
-                    {
-                        "name":  "dev-tools",
-                        "branch":  "dev-tools",
-                        "enabled":  true,
-                        "plugins":  [
-
-                                    ],
-                        "description":  "Standalone WinRust Dev Tools GUI app"
-                    },
-                    {
-                        "name":  "project",
-                        "branch":  "project",
-                        "enabled":  true,
-                        "plugins":  [
-
-                                    ],
-                        "description":  "Tracked project/ workspace: sync tooling, per-module docs/scripts, and shared dev helpers"
-                    }
-                ]
+  "baseRef": "upstream/main",
+  "mainBranch": "main",
+  "syncedBranch": "synced-main",
+  "worktreesRoot": "C:\\Users\\Admin\\Desktop\\WinRust-modules",
+  "autoSync": true,
+  "modules": [
+    {
+      "name": "project",
+      "branch": "project",
+      "enabled": true,
+      "plugins": [],
+      "description": "Tracked project/ workspace: sync tooling, per-module docs/scripts, and shared dev helpers"
+    },
+    {
+      "name": "icon-scroll-fix",
+      "branch": "icon-scroll-fix",
+      "enabled": true,
+      "plugins": [
+        "topbar",
+        "rust-settings"
+      ],
+      "description": "Wheel-over-button Minimize / Original mode (PR #3480)"
+    },
+    {
+      "name": "taskbar-search-taskview-icons",
+      "branch": "taskbar-search-taskview-icons",
+      "enabled": true,
+      "plugins": [
+        "topbar"
+      ],
+      "description": "Crisp vector Search and Task View icons on the taskbar"
+    },
+    {
+      "name": "border-fx",
+      "branch": "border-fx",
+      "enabled": false,
+      "plugins": [],
+      "description": "BorderFX window border/glass overlay plugin (optional)"
+    },
+    {
+      "name": "dev-tools",
+      "branch": "dev-tools",
+      "enabled": true,
+      "plugins": [],
+      "description": "Standalone WinRust Dev Tools GUI app"
+    }
+  ]
 }
