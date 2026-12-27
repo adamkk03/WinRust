@@ -17,7 +17,7 @@ pub(crate) unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, 
             // No resting pill: every other bar button stays clear at rest, so translucent bars never show an opaque backdrop or dark AA corners (#2637).
             glow(dc, k, hot == k, rc, pal().bg, mix(pal().hover, pal().accent, 0.35), sc(8));
         }
-        text(dc, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", POW_H => hibernate_glyph(), _ => "\u{E765}" }, rc, pal().text, DT_CENTER);
+        text(dc, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", POW_H => hibernate_glyph(), _ => "\u{E765}" }, rc, icon_ink(), DT_CENTER);
     }
     SelectObject(dc, f_glyph);
 }
@@ -71,7 +71,7 @@ unsafe fn navigation_font(cell: RECT, fallback: HFONT) -> HFONT {
 }
 
 /// The icon font at `px` device pixels, or `fallback`.
-pub(crate) unsafe fn symbol_font(px: i32, fallback: HFONT) -> HFONT {
+unsafe fn symbol_font(px: i32, fallback: HFONT) -> HFONT {
     thread_local! {
         static NAV_FONTS: Cell<[(u64, HFONT); 4]> = const { Cell::new([(0, null_mut()); 4]) };
     }
@@ -92,7 +92,7 @@ pub(crate) unsafe fn lead_icon(dc: HDC, glyph: &str, cell: RECT, hot: bool, f_gl
     let cx = (cell.left + cell.right) as f32 / 2.0;
     let cy = (cell.top + cell.bottom) as f32 / 2.0;
     let side = crate::paint::navigation_px(cell).unwrap_or_else(|| icon_sc(16)) as f32;
-    let ink = if hot { pal().text } else { mix(pal().dim, pal().text, 0.5) };
+    let ink = if hot { icon_ink() } else { mix(pal().dim, icon_ink(), 0.5) };
     let drawn = match glyph {
         SEARCH_GLYPH => crate::mac::magnifier(dc, cx, cy, (side * 0.92).max(10.0), ink, 1.0),
         TASKVIEW_GLYPH => crate::mac::windows_mark(dc, cx, cy, (side * 1.05).max(12.0), ink, 1.0),
@@ -139,7 +139,7 @@ pub(crate) unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, c
         glow(dc, TOOLS, hot == TOOLS || open, rc, mix(pal().bg, pal().hover, 0.5), pal().hover, sc(8));
         let turn = hv(900_001, open);
         let deg = if at_top() { 180.0 } else { 0.0 } + 180.0 * turn;
-        let ink = mix(mix(pal().dim, pal().text, 0.6), pal().accent, turn);
+        let ink = mix(mix(pal().dim, icon_ink(), 0.6), pal().accent, turn);
         chevron(dc, (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2, icon_sc(5), deg, ink);
         SelectObject(dc, f_glyph);
     }
