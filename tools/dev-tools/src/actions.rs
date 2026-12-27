@@ -22,6 +22,9 @@ pub enum Action {
     UpdateModule { name: String, rebase: bool },
     UpdateAll,
     AddModule { name: String, branch: String, plugins: Vec<String>, description: String, create_branch: bool },
+    PromptDeleteModule(String),
+    DeleteModule { name: String, force: bool, keep_branch: bool },
+    AbortMainGitOp,
     UpdateModuleMeta { name: String, plugins: Vec<String>, description: String },
     RemoveModule(String),
     InstallHooks,
@@ -79,11 +82,24 @@ pub fn dispatch(action: Action, root: &Path, st: Option<&AppState>, runner: &Job
         Action::UpdateModuleMeta { name, plugins, description } => apply_cfg(state::update_module_meta(root, &name, plugins, description), format!("Updated metadata for {name}"), root, runner, tx, ctx),
         Action::RemoveModule(name) => apply_cfg(state::remove_module(root, &name), format!("Removed {name} from modules.json"), root, runner, tx, ctx),
         Action::FetchAll => run(ps_cmd(
-            "Fetch upstream & origin",
-            "git fetch upstream; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; git fetch origin; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Output 'Fetch complete.'".into(),
+            "Fetch upstream & origin (--prune)",
+            "git fetch --prune upstream; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; git fetch --prune origin; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Output 'Fetch & prune complete.'".into(),
             root.to_path_buf(),
-            "git fetch upstream && git fetch origin",
+            "git fetch --prune upstream && git fetch --prune origin",
         )),
+        Action::AbortMainGitOp => run(ps_cmd(
+            "Abort stuck git op in main checkout",
+            "git merge --abort 2>$null; git rebase --abort 2>$null; git cherry-pick --abort 2>$null; git status -sb".into(),
+            root.to_path_buf(),
+            "git merge/rebase --abort",
+        )),
+        Action::PromptDeleteModule(_) => {}
+        Action::DeleteModule { name, force, keep_branch } => {
+            let mut a = vec!["delete-module", name.as_str()];
+            if force { a.push("-Force"); }
+            if keep_branch { a.push("-KeepBranch"); }
+            run(ps_spec(root, format!("Delete module {name}"), r"project\sync\sync.ps1", &a));
+        }
         Action::SyncNow { fetch, check, build } => {
             let mut a = vec!["sync"];
             if fetch { a.push("-Fetch"); }
@@ -100,7 +116,7 @@ pub fn dispatch(action: Action, root: &Path, st: Option<&AppState>, runner: &Job
             run(ps_spec(root, format!("Update {name}"), r"project\sync\sync.ps1", &a));
         }
         Action::AddModule { name, branch, plugins, description, create_branch } => {
-            let script = root.join(r"project\sync\sync.ps1");
+            let script = crate::runner::resolve_script(root, r"project\sync\sync.ps1");
             let mut args = vec!["-NoProfile".into(), "-ExecutionPolicy".into(), "Bypass".into(), "-File".into(), script.display().to_string(), "add-module".into(), name.clone()];
             if !branch.is_empty() { args.extend(["-Branch".into(), branch]); }
             if !plugins.is_empty() { args.extend(["-Plugins".into(), plugins.join(",")]); }

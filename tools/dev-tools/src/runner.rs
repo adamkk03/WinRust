@@ -199,8 +199,30 @@ fn stream_pipe<R: std::io::Read>(reader: R, is_err: bool, tx: Sender<AppEvent>, 
     }
 }
 
+pub fn resolve_script(root: &Path, script_rel: &str) -> PathBuf {
+    let direct = root.join(script_rel);
+    if direct.is_file() {
+        return direct;
+    }
+    if script_rel.starts_with("project\\") || script_rel.starts_with("project/") {
+        if let Ok(cfg) = crate::state::load_config(root) {
+            let wt = PathBuf::from(&cfg.worktrees_root).join("project").join(script_rel);
+            if wt.is_file() {
+                return wt;
+            }
+        }
+        if let Some(parent) = root.parent() {
+            let sibling = parent.join("WinRust-modules").join("project").join(script_rel);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    direct
+}
+
 pub fn ps_spec(root: &Path, label: impl Into<String>, script_rel: &str, extra_args: &[&str]) -> JobSpec {
-    let script = root.join(script_rel);
+    let script = resolve_script(root, script_rel);
     let mut args = vec![
         "-NoProfile".into(),
         "-ExecutionPolicy".into(),

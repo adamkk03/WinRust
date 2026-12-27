@@ -75,7 +75,8 @@ pub fn build_state(root: &Path, active_job: Option<JobSummary>, recent_jobs: Vec
 
     let current_branch = git::current_branch(root);
     let main_dirty_count = git::tracked_dirty_count(root);
-    let main_clean = main_dirty_count == 0 && !git::in_progress_git_op(root);
+    let main_in_git_op = git::in_progress_git_op(root);
+    let main_clean = main_dirty_count == 0 && !main_in_git_op;
 
     let base_full = git::rev_parse_full(root, &cfg.base_ref).unwrap_or_default();
     let main_full = git::rev_parse_full(root, &format!("refs/heads/{}", cfg.main_branch)).unwrap_or_default();
@@ -107,7 +108,7 @@ pub fn build_state(root: &Path, active_job: Option<JobSummary>, recent_jobs: Vec
     }
 
     let synced_up_to_date = check_stamp_matches(&cfg, &base_full, &synced_full, &modules, stamp.as_ref());
-    let warnings = warnings::compute(&cfg, &current_branch, main_clean, main_dirty_count, synced_up_to_date, hooks_installed, HOOK_NAMES.len(), launcher_built, payload_count, &modules, &recent_jobs);
+    let warnings = warnings::compute(&cfg, &current_branch, main_clean, main_in_git_op, main_dirty_count, synced_up_to_date, hooks_installed, HOOK_NAMES.len(), launcher_built, payload_count, &modules, &recent_jobs);
 
     let plugins = KNOWN_PLUGINS
         .iter()
@@ -130,6 +131,7 @@ pub fn build_state(root: &Path, active_job: Option<JobSummary>, recent_jobs: Vec
         main_root: root.display().to_string(),
         current_branch,
         main_clean,
+        main_in_git_op,
         main_dirty_count,
         base_ref: cfg.base_ref,
         base_sha: git::short_sha(&base_full),
@@ -174,6 +176,8 @@ fn inspect_module(
     };
     let origin_ref = format!("refs/remotes/origin/{}", m.branch);
     let has_origin = git::rev_parse_full(root, &origin_ref).is_some();
+    let tracked_remote = git::git_run(root, &["config", "--get", &format!("branch.{}.remote", m.branch)]).1;
+    let remote_gone = !has_origin && tracked_remote == "origin";
     let (behind_origin, ahead_origin) = if exists && has_origin {
         git::ahead_behind(root, &format!("origin/{}", m.branch), &m.branch)
     } else {
@@ -207,6 +211,7 @@ fn inspect_module(
         behind_base,
         ahead_base,
         has_origin,
+        remote_gone,
         behind_origin,
         ahead_origin,
         in_synced,

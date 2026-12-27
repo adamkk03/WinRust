@@ -5,6 +5,7 @@ pub fn compute(
     cfg: &ModulesConfig,
     current_branch: &str,
     main_clean: bool,
+    main_in_git_op: bool,
     main_dirty_count: usize,
     synced_up_to_date: bool,
     hooks_installed: usize,
@@ -15,10 +16,16 @@ pub fn compute(
     recent_jobs: &[JobSummary],
 ) -> Vec<WarningItem> {
     let mut w = Vec::new();
-    if !main_clean {
+    if main_in_git_op {
+        w.push(item(
+            "main-git-op", "error", "Main checkout has an in-progress merge or rebase",
+            "Abort the stuck git operation in WinRust-BorderFx to unlock syncing.".into(),
+            None, Some(("Abort Git Op", "abort_main_git_op", "")),
+        ));
+    } else if !main_clean {
         w.push(item(
             "main-dirty", "error", "Main checkout has uncommitted changes",
-            format!("{main_dirty_count} modified tracked file(s) or an active git op in main checkout. Sync is blocked until clean."),
+            format!("{main_dirty_count} modified tracked file(s) in main checkout. Sync is blocked until clean."),
             None, Some(("Open Folder", "open_folder", &cfg.synced_branch)),
         ));
     }
@@ -35,6 +42,15 @@ pub fn compute(
             "Rebuild the synced branch to include all current module tips.".into(),
             None, Some(("Sync Now", "sync_now", "")),
         ));
+    }
+    for m in modules {
+        if m.remote_gone {
+            w.push(item(
+                &format!("remote-gone-{}", m.name), "info", format!("{}: remote branch deleted (PR merged?)", m.name),
+                format!("origin/{} no longer exists. You can safely delete its worktree and local branch.", m.branch),
+                Some(&m.name), Some(("Delete Module", "delete_module", &m.name)),
+            ));
+        }
     }
     for m in modules.iter().filter(|m| m.enabled) {
         if !m.conflicts_base.is_empty() {
@@ -158,6 +174,7 @@ mod tests {
             behind_base: 2,
             ahead_base: 1,
             has_origin: true,
+            remote_gone: false,
             behind_origin: 0,
             ahead_origin: 1,
             in_synced: false,
@@ -166,7 +183,7 @@ mod tests {
             conflicts_base: vec!["a.rs".into()],
             conflicts_synced: vec![],
         }];
-        let ws = compute(&cfg, "main", false, 2, false, 0, 3, false, 0, &mods, &[]);
+        let ws = compute(&cfg, "main", false, false, 2, false, 0, 3, false, 0, &mods, &[]);
         let ids: Vec<&str> = ws.iter().map(|w| w.id.as_str()).collect();
         assert!(ids.contains(&"main-dirty"));
         assert!(ids.contains(&"needs-sync"));

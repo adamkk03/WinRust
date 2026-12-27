@@ -16,7 +16,7 @@ use runner::JobRunner;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
-use ui::{MainTab, console::ConsoleState, inspector::InspectorState, modal::AddModuleModal};
+use ui::{MainTab, console::ConsoleState, inspector::InspectorState, modal::{AddModuleModal, DeleteModuleModal}};
 
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
 
@@ -42,6 +42,7 @@ struct DevToolsApp {
     inspector: InspectorState,
     console: ConsoleState,
     add_modal: AddModuleModal,
+    delete_modal: DeleteModuleModal,
     toast: Option<Toast>,
     last_auto_refresh: Instant,
 }
@@ -69,6 +70,7 @@ impl DevToolsApp {
             inspector: InspectorState::default(),
             console: ConsoleState::default(),
             add_modal: AddModuleModal::default(),
+            delete_modal: DeleteModuleModal::default(),
             toast: None,
             last_auto_refresh: Instant::now(),
         }
@@ -179,6 +181,7 @@ impl eframe::App for DevToolsApp {
             });
 
         ui::modal::draw(ctx, &mut self.add_modal, &mut pending_actions);
+        ui::modal::draw_delete(ctx, &mut self.delete_modal, &mut pending_actions);
 
         // Floating toast notification
         if let Some(t) = &self.toast {
@@ -198,6 +201,12 @@ impl eframe::App for DevToolsApp {
         }
 
         for act in pending_actions {
+            if let Action::PromptDeleteModule(name) = act {
+                if let Some(m) = self.state.as_ref().and_then(|s| s.modules.iter().find(|m| m.name == name)) {
+                    self.delete_modal.open_for(m);
+                }
+                continue;
+            }
             actions::dispatch(act, &self.main_root, self.state.as_ref(), &self.runner, &self.tx, ctx);
         }
     }

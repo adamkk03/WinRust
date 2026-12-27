@@ -100,6 +100,8 @@ fn draw_action_btn(ui: &mut egui::Ui, w: &WarningItem, st: &AppState, busy: bool
 
 fn map_warning_action(cmd: &str, target: &str, st: &AppState) -> Option<Action> {
     match cmd {
+        "abort_main_git_op" => Some(Action::AbortMainGitOp),
+        "delete_module" => Some(Action::PromptDeleteModule(target.into())),
         "sync_now" => Some(Action::SyncNow { fetch: false, check: false, build: false }),
         "install_hooks" => Some(Action::InstallHooks),
         "build_launcher" => Some(Action::BuildLauncher),

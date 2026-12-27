@@ -201,13 +201,18 @@ fn draw_module_tab(
             ui.label(RichText::new("Desc:").size(11.5).color(TEXT_MUTED));
             ui.add(egui::TextEdit::singleline(&mut ins.edit_desc).desired_width(225.0));
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if theme::compact_btn(ui, "Save Metadata").clicked() {
                 let plugs = ins.edit_plugins.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
                 actions.push(Action::UpdateModuleMeta { name: m.name.clone(), plugins: plugs, description: ins.edit_desc.clone() });
             }
-            if theme::accent_button(ui, "Unregister", RED).on_hover_text("Remove from modules.json (keeps git branch)").clicked() {
-                actions.push(Action::RemoveModule(m.name.clone()));
+            if m.name != "project" {
+                if theme::compact_btn(ui, "Unregister").on_hover_text("Remove from modules.json only (keeps worktree & branch)").clicked() {
+                    actions.push(Action::RemoveModule(m.name.clone()));
+                }
+                if theme::accent_button(ui, "Delete...", RED).on_hover_text("Delete worktree, local branch & manifest entry").clicked() {
+                    actions.push(Action::PromptDeleteModule(m.name.clone()));
+                }
             }
         });
     });

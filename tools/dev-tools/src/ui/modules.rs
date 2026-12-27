@@ -99,6 +99,13 @@ pub fn draw(
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_enabled_ui(!busy, |ui| {
+                                if m.remote_gone && m.name != "project" {
+                                    let r = theme::accent_button(ui, "Delete", RED).on_hover_text("Remote branch deleted — clean up worktree, local branch & manifest");
+                                    control_rects.push(r.rect);
+                                    if r.clicked() {
+                                        actions.push(Action::PromptDeleteModule(m.name.clone()));
+                                    }
+                                }
                                 if !m.plugins.is_empty() {
                                     let p = m.plugins[0].clone();
                                     let r = theme::compact_btn(ui, "Check").on_hover_text(format!("Run scripts/check.ps1 -p {p}"));
@@ -164,6 +171,8 @@ pub fn draw(
                         if m.has_origin {
                             let orig_col = if m.ahead_origin > 0 { CYAN } else if m.behind_origin > 0 { AMBER } else { TEXT_DIM };
                             theme::pill(ui, &format!("origin ^{} v{}", m.ahead_origin, m.behind_origin), orig_col);
+                        } else if m.remote_gone {
+                            theme::pill(ui, "remote deleted (merged?)", VIOLET);
                         } else {
                             theme::pill(ui, "local only", VIOLET);
                         }
