@@ -237,7 +237,9 @@ fn check_stamp_matches(
     if enabled.len() != st.modules.len() {
         return false;
     }
-    enabled.iter().zip(&st.modules).all(|(m, s)| {
-        m.branch == s.branch && m.in_synced && s.sha.starts_with(&m.tip) && !m.tip.is_empty()
+    enabled.iter().all(|m| {
+        m.in_synced
+            && !m.tip.is_empty()
+            && st.modules.iter().any(|s| s.branch == m.branch && s.sha.starts_with(&m.tip))
     }) && cfg.synced_branch == st.synced_branch
 }
