@@ -4,6 +4,7 @@ use crate::theme::{self, AMBER, BG_CARD, BG_SURFACE, BORDER, CYAN, GREEN, ORANGE
 use crate::ui::{InspectorTab, warnings};
 use eframe::egui::{self, Margin, RichText, Stroke};
 
+#[derive(Default)]
 pub struct InspectorState {
     pub tab: InspectorTab,
     pub commit_msg: String,
@@ -11,19 +12,6 @@ pub struct InspectorState {
     pub edit_desc: String,
     pub edit_for: Option<String>,
     pub use_rebase: bool,
-}
-
-impl Default for InspectorState {
-    fn default() -> Self {
-        Self {
-            tab: InspectorTab::ModuleGit,
-            commit_msg: String::new(),
-            edit_plugins: String::new(),
-            edit_desc: String::new(),
-            edit_for: None,
-            use_rebase: false,
-        }
-    }
 }
 
 pub fn draw(
@@ -99,21 +87,17 @@ fn draw_module_tab(
         ui.label(RichText::new("GIT & WORKTREE").size(11.0).strong().color(TEXT_DIM));
         ui.horizontal_wrapped(|ui| {
             if let Some(wt) = &m.worktree {
-                if theme::compact_btn(ui, "Folder").on_hover_text("Open worktree in Explorer").clicked() { actions.push(Action::OpenFolder(wt.into())); }
+                if theme::compact_btn(ui, "Folder").on_hover_text("Open worktree in rust-explorer").clicked() { actions.push(Action::OpenFolder(wt.into())); }
                 if theme::compact_btn(ui, "Term").on_hover_text("Open PowerShell in worktree").clicked() { actions.push(Action::OpenTerminal(wt.into())); }
                 ui.add_enabled_ui(!busy, |ui| {
                     if theme::compact_btn(ui, "Drop WT").on_hover_text("Remove worktree (keeps branch)").clicked() { actions.push(Action::RemoveWorktree(m.name.clone())); }
                 });
             } else {
                 ui.add_enabled_ui(!busy, |ui| {
-                    if theme::accent_button(ui, "Create WT", CYAN).clicked() {
-                        actions.push(Action::CreateWorktree(m.name.clone()));
-                    }
+                    if theme::accent_button(ui, "Create WT", CYAN).clicked() { actions.push(Action::CreateWorktree(m.name.clone())); }
                 });
             }
-            if theme::compact_btn(ui, "Reload").clicked() {
-                actions.push(Action::InspectModule(m.name.clone()));
-            }
+            if theme::compact_btn(ui, "Reload").clicked() { actions.push(Action::InspectModule(m.name.clone())); }
         });
 
         ui.add_space(4.0);
@@ -123,8 +107,18 @@ fn draw_module_tab(
                 if theme::accent_button(ui, "Update", AMBER).on_hover_text("Merge (or rebase) upstream/main into this module and re-sync").clicked() {
                     actions.push(Action::UpdateModule { name: m.name.clone(), rebase: ins.use_rebase });
                 }
+                if m.behind_origin > 0 && m.worktree.is_some()
+                    && theme::accent_button(ui, "Pull", AMBER).on_hover_text("git pull --no-edit from origin").clicked()
+                {
+                    actions.push(Action::GitPull(m.name.clone()));
+                }
                 if theme::accent_button(ui, "Push", CYAN).on_hover_text("git push -u origin <branch>").clicked() {
                     actions.push(Action::GitPush(m.name.clone()));
+                }
+                if m.behind_origin > 0 && m.ahead_origin > 0
+                    && theme::accent_button(ui, "Force Push", RED).on_hover_text("git push --force-with-lease -u origin <branch>").clicked()
+                {
+                    actions.push(Action::GitForcePush(m.name.clone()));
                 }
                 if m.dirty_count > 0 && theme::compact_btn(ui, "Stash").clicked() {
                     actions.push(Action::GitStash(m.name.clone()));

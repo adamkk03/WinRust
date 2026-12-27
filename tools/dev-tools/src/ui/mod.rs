@@ -13,8 +13,9 @@ pub enum MainTab {
     GitGraph,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InspectorTab {
+    #[default]
     ModuleGit,
     Warnings,
     RepoOps,

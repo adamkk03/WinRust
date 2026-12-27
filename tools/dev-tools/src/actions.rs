@@ -26,7 +26,9 @@ pub enum Action {
     InstallHooks,
     UninstallHooks,
     GitCommit { name: String, message: String },
+    GitPull(String),
     GitPush(String),
+    GitForcePush(String),
     GitStash(String),
     PruneWorktrees,
     CheckPlugin(String),
@@ -62,7 +64,7 @@ pub fn dispatch(action: Action, root: &Path, st: Option<&AppState>, runner: &Job
     match action {
         Action::Refresh => runner.trigger_refresh(root.to_path_buf()),
         Action::CancelJob => { runner.cancel(); }
-        Action::OpenFolder(p) => { let _ = Command::new("explorer.exe").arg(&p).spawn(); }
+        Action::OpenFolder(p) => open_in_file_manager(root, &p),
         Action::OpenTerminal(p) => {
             let _ = Command::new("cmd.exe")
                 .args(["/C", "start", "powershell.exe", "-NoExit", "-Command", &format!("Set-Location -LiteralPath '{}'", p.display())])
@@ -112,9 +114,17 @@ pub fn dispatch(action: Action, root: &Path, st: Option<&AppState>, runner: &Job
             let esc = message.replace('\'', "''");
             run(ps_cmd(format!("Commit in {name}"), format!("git add -A; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; git commit -m '{esc}'"), PathBuf::from(&wt), format!("git -C {name} add -A && git commit -m \"{message}\"")));
         }
+        Action::GitPull(name) => {
+            let Some(wt) = find_worktree(st, &name) else { toast(tx, ctx, true, format!("Create a worktree for '{name}' first.")); return; };
+            run(cmd_spec(format!("Pull {name} from origin"), "git", vec!["pull".into(), "--no-edit".into()], PathBuf::from(&wt), format!("git -C {name} pull --no-edit")));
+        }
         Action::GitPush(name) => {
             let br = find_branch(st, &name).unwrap_or(name);
             run(cmd_spec(format!("Push {br} -> origin"), "git", vec!["push".into(), "-u".into(), "origin".into(), br.clone()], root.to_path_buf(), format!("git push -u origin {br}")));
+        }
+        Action::GitForcePush(name) => {
+            let br = find_branch(st, &name).unwrap_or(name);
+            run(cmd_spec(format!("Force push {br} -> origin"), "git", vec!["push".into(), "--force-with-lease".into(), "-u".into(), "origin".into(), br.clone()], root.to_path_buf(), format!("git push --force-with-lease -u origin {br}")));
         }
         Action::GitStash(name) => {
             let Some(wt) = find_worktree(st, &name) else { toast(tx, ctx, true, format!("No worktree for '{name}'.")); return; };
@@ -162,6 +172,22 @@ fn apply_cfg(res: Result<(), String>, ok_msg: String, root: &Path, runner: &JobR
 fn toast(tx: &Sender<AppEvent>, ctx: &egui::Context, is_err: bool, message: String) {
     let _ = tx.send(AppEvent::Toast { is_err, message });
     ctx.request_repaint();
+}
+
+fn open_in_file_manager(root: &Path, target: &Path) {
+    let mut candidates = Vec::new();
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(PathBuf::from(pf).join("rust-explorer").join("rust-explorer.exe"));
+    }
+    candidates.push(root.join("payload").join("rust-explorer.exe"));
+    candidates.push(root.join("target").join("release").join("rust-explorer.exe"));
+
+    if let Some(rx) = candidates.into_iter().find(|p| p.is_file())
+        && Command::new(rx).arg(target).spawn().is_ok()
+    {
+        return;
+    }
+    let _ = Command::new("explorer.exe").arg(target).spawn();
 }
 
 fn find_worktree(st: Option<&AppState>, name: &str) -> Option<String> {
