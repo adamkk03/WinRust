@@ -20,9 +20,9 @@ pub fn draw(
                 .inner_margin(Margin::symmetric(12, 8)),
         )
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("WinRust Dev Tools").size(15.0).strong().color(theme::TEXT));
-                ui.add_space(6.0);
+                ui.add_space(4.0);
 
                 if let Some(s) = st {
                     let sync_col = if !s.main_clean {
@@ -47,12 +47,8 @@ pub fn draw(
 
                     let err_n = s.warnings.iter().filter(|w| w.severity == "error").count();
                     let warn_n = s.warnings.iter().filter(|w| w.severity == "warn").count();
-                    if err_n > 0 {
-                        theme::pill(ui, &format!("{err_n} ERR"), RED);
-                    }
-                    if warn_n > 0 {
-                        theme::pill(ui, &format!("{warn_n} WARN"), AMBER);
-                    }
+                    if err_n > 0 { theme::pill(ui, &format!("{err_n} ERR"), RED); }
+                    if warn_n > 0 { theme::pill(ui, &format!("{warn_n} WARN"), AMBER); }
                 } else {
                     ui.spinner();
                     ui.label(RichText::new("Inspecting workspace...").size(12.0).color(TEXT_MUTED));
@@ -60,7 +56,7 @@ pub fn draw(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if busy {
-                        if theme::accent_button(ui, "Cancel Job", RED).clicked() {
+                        if theme::accent_button(ui, "Cancel", RED).clicked() {
                             actions.push(Action::CancelJob);
                         }
                         ui.spinner();
@@ -69,19 +65,19 @@ pub fn draw(
                         *open_add_modal = true;
                     }
                     ui.add_enabled_ui(!busy, |ui| {
-                        if theme::accent_button(ui, "Install Enabled", ORANGE)
+                        if theme::accent_button(ui, "Install", ORANGE)
                             .on_hover_text("Update installed plugins for all enabled modules (prompts UAC)")
                             .clicked()
                         {
                             actions.push(Action::InstallEnabled);
                         }
-                        if ui.button("Build Plugins").on_hover_text("Run scripts/build-plugins.ps1 to refresh payload\\").clicked() {
+                        if ui.button("Build").on_hover_text("Run scripts/build-plugins.ps1 to refresh payload\\").clicked() {
                             actions.push(Action::BuildPlugins);
                         }
-                        if ui.button("Check All").on_hover_text("Run full scripts/check.ps1 (clippy + tests)").clicked() {
+                        if ui.button("Check").on_hover_text("Run full scripts/check.ps1 (clippy + tests)").clicked() {
                             actions.push(Action::CheckAll);
                         }
-                        if theme::accent_button(ui, "Sync Now", GREEN)
+                        if theme::accent_button(ui, "Sync", GREEN)
                             .on_hover_text("Rebuild synced-main from upstream/main + all enabled modules")
                             .clicked()
                         {

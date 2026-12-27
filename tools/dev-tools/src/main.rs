@@ -208,8 +208,8 @@ fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("WinRust Dev Tools")
-            .with_inner_size([1360.0, 840.0])
-            .with_min_inner_size([1020.0, 620.0])
+            .with_inner_size([1240.0, 760.0])
+            .with_min_inner_size([920.0, 560.0])
             .with_icon(icon),
         ..Default::default()
     };

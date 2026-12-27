@@ -37,9 +37,9 @@ pub fn draw(
 ) {
     egui::SidePanel::right("inspector")
         .resizable(true)
-        .default_width(390.0)
-        .min_width(300.0)
-        .max_width(560.0)
+        .default_width(370.0)
+        .min_width(310.0)
+        .max_width(540.0)
         .frame(
             egui::Frame::new()
                 .fill(BG_SURFACE)
@@ -99,19 +99,19 @@ fn draw_module_tab(
         ui.label(RichText::new("GIT & WORKTREE").size(11.0).strong().color(TEXT_DIM));
         ui.horizontal_wrapped(|ui| {
             if let Some(wt) = &m.worktree {
-                if theme::compact_btn(ui, "Open Folder").clicked() { actions.push(Action::OpenFolder(wt.into())); }
-                if theme::compact_btn(ui, "Terminal").clicked() { actions.push(Action::OpenTerminal(wt.into())); }
+                if theme::compact_btn(ui, "Folder").on_hover_text("Open worktree in Explorer").clicked() { actions.push(Action::OpenFolder(wt.into())); }
+                if theme::compact_btn(ui, "Term").on_hover_text("Open PowerShell in worktree").clicked() { actions.push(Action::OpenTerminal(wt.into())); }
                 ui.add_enabled_ui(!busy, |ui| {
-                    if theme::compact_btn(ui, "Remove WT").clicked() { actions.push(Action::RemoveWorktree(m.name.clone())); }
+                    if theme::compact_btn(ui, "Drop WT").on_hover_text("Remove worktree (keeps branch)").clicked() { actions.push(Action::RemoveWorktree(m.name.clone())); }
                 });
             } else {
                 ui.add_enabled_ui(!busy, |ui| {
-                    if theme::accent_button(ui, "Create Worktree", CYAN).clicked() {
+                    if theme::accent_button(ui, "Create WT", CYAN).clicked() {
                         actions.push(Action::CreateWorktree(m.name.clone()));
                     }
                 });
             }
-            if theme::compact_btn(ui, "Reload Detail").clicked() {
+            if theme::compact_btn(ui, "Reload").clicked() {
                 actions.push(Action::InspectModule(m.name.clone()));
             }
         });
@@ -120,10 +120,10 @@ fn draw_module_tab(
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut ins.use_rebase, "Rebase");
             ui.add_enabled_ui(!busy, |ui| {
-                if theme::accent_button(ui, "Update from upstream", AMBER).clicked() {
+                if theme::accent_button(ui, "Update", AMBER).on_hover_text("Merge (or rebase) upstream/main into this module and re-sync").clicked() {
                     actions.push(Action::UpdateModule { name: m.name.clone(), rebase: ins.use_rebase });
                 }
-                if theme::accent_button(ui, "Push -> origin", CYAN).clicked() {
+                if theme::accent_button(ui, "Push", CYAN).on_hover_text("git push -u origin <branch>").clicked() {
                     actions.push(Action::GitPush(m.name.clone()));
                 }
                 if m.dirty_count > 0 && theme::compact_btn(ui, "Stash").clicked() {
@@ -134,9 +134,10 @@ fn draw_module_tab(
 
         if m.worktree.is_some() {
             ui.add_space(6.0);
-            ui.label(RichText::new("Stage all & commit in module worktree (auto-syncs synced-main):").size(11.0).color(TEXT_MUTED));
+            ui.label(RichText::new("Stage all & commit in worktree (auto-syncs):").size(11.0).color(TEXT_MUTED));
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut ins.commit_msg).hint_text("Commit message...").desired_width(210.0));
+                let w = (ui.available_width() - 74.0).max(120.0);
+                ui.add(egui::TextEdit::singleline(&mut ins.commit_msg).hint_text("Commit message...").desired_width(w));
                 ui.add_enabled_ui(!busy && !ins.commit_msg.trim().is_empty(), |ui| {
                     if theme::accent_button(ui, "Commit", GREEN).clicked() {
                         let msg = std::mem::take(&mut ins.commit_msg);
@@ -176,7 +177,9 @@ fn draw_module_tab(
             ui.add_space(6.0);
             theme::card_frame().show(ui, |ui| {
                 ui.label(RichText::new("DIFF STAT VS UPSTREAM").size(11.0).strong().color(TEXT_DIM));
-                ui.label(RichText::new(&d.diff_stat).monospace().size(10.5).color(TEXT_MUTED));
+                egui::ScrollArea::horizontal().id_salt("diff_stat_h").max_height(130.0).show(ui, |ui| {
+                    ui.label(RichText::new(&d.diff_stat).monospace().size(10.5).color(TEXT_MUTED));
+                });
             });
         }
 
