@@ -5,6 +5,7 @@ Each feature branch that needs private planning docs, prototype notes, local tes
 ## Current Modules
 
 - [`border-fx/`](./border-fx/README.md) — BorderFX DComp/glass overlay planning docs, dev/injection scripts, Windows Sandbox harness, and environment notes.
+- [`icon-scroll-fix/`](./icon-scroll-fix/HANDOFF.md) — Handoff & investigation notes for the `topbar` app-icon click freeze bisect.
 
 ## Adding a New Module Workspace
 
