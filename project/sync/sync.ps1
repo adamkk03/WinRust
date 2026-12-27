@@ -729,6 +729,26 @@ function Do-Worktrees {
     foreach ($m in $targets) { Ensure-WorktreeForModule $cfg $m | Out-Null }
 }
 
+function Remove-WorktreeSafe([string]$WtPath, [switch]$ForceRemove) {
+    $rmArgs = if ($ForceRemove) { @('worktree', 'remove', '--force', $WtPath) } else { @('worktree', 'remove', $WtPath) }
+    $res = Invoke-Git $MainRoot $rmArgs -AllowFail
+    Invoke-Git $MainRoot @('worktree', 'prune') -AllowFail | Out-Null
+    if (Test-Path -LiteralPath $WtPath) {
+        for ($i = 0; $i -lt 3; $i++) {
+            Start-Sleep -Milliseconds 250
+            Remove-Item -LiteralPath $WtPath -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $WtPath)) { break }
+        }
+    }
+    if (Test-Path -LiteralPath $WtPath) {
+        $wtMap = Get-WorktreeMap
+        if ($wtMap.Values -contains ($WtPath -replace '\\', '/') -or $wtMap.Values -contains $WtPath) {
+            throw "Failed to remove worktree $WtPath (exit $($res.ExitCode)): $($res.Text)"
+        }
+        Write-Warning "[worktree] Worktree unregistered, but folder '$WtPath' is still locked by another app (e.g. Explorer/IDE). Close it and delete the empty folder."
+    }
+}
+
 function Do-RemoveWorktree {
     if (-not $Target) { throw "Specify a module name: sync.ps1 remove-worktree <module>" }
     $cfg = Load-Config
@@ -741,7 +761,7 @@ function Do-RemoveWorktree {
     }
     $p = $wtMap[$m.branch]
     if ($p -eq $MainRoot) { throw "Refusing to remove the main checkout." }
-    Invoke-Git $MainRoot @('worktree', 'remove', $p) | Out-Null
+    Remove-WorktreeSafe $p -ForceRemove:$Force
     Say "[worktree] Removed $p (branch '$($m.branch)' kept)."
 }
 
@@ -845,7 +865,7 @@ function Do-DeleteModule {
     $wasEnabled = [bool]$m.enabled
     $br = $m.branch
 
-    # 1. Remove worktree if present
+    # 1. Remove worktree if present (Windows-resilient against transient folder locks)
     $wtMap = Get-WorktreeMap
     if ($wtMap.ContainsKey($br)) {
         $wtPath = $wtMap[$br]
@@ -853,8 +873,12 @@ function Do-DeleteModule {
             throw "Refusing to remove main checkout (branch '$br' is checked out in $MainRoot)."
         }
         Say "[delete-module] Removing worktree $wtPath..."
-        $rmArgs = if ($Force) { @('worktree', 'remove', '--force', $wtPath) } else { @('worktree', 'remove', $wtPath) }
-        Invoke-Git $MainRoot $rmArgs | Out-Null
+        Remove-WorktreeSafe $wtPath -ForceRemove:$Force
+    } else {
+        $orphanDir = Join-Path $cfg.worktreesRoot $m.name
+        if (Test-Path -LiteralPath $orphanDir) {
+            Remove-Item -LiteralPath $orphanDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     # 2. Delete local branch unless -KeepBranch
