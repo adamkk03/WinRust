@@ -20,6 +20,7 @@ pub enum Action {
     CreateAllWorktrees,
     RemoveWorktree(String),
     UpdateModule { name: String, rebase: bool },
+    UpdateAll,
     AddModule { name: String, branch: String, plugins: Vec<String>, description: String, create_branch: bool },
     UpdateModuleMeta { name: String, plugins: Vec<String>, description: String },
     RemoveModule(String),
@@ -35,6 +36,7 @@ pub enum Action {
     CheckAll,
     TestFilter { package: Option<String>, filter: String },
     AdrCheck,
+    BuildFast,
     BuildPlugins,
     BuildAll,
     BuildLauncher,
@@ -150,6 +152,8 @@ pub fn dispatch(action: Action, root: &Path, st: Option<&AppState>, runner: &Job
             run(cmd_spec("Cargo test", "cargo", args, root.to_path_buf(), disp));
         }
         Action::AdrCheck => run(cmd_spec("ADR-0001 line check", "python", vec!["-X".into(), "utf8".into(), r"scripts\check-adr-lines.py".into()], root.to_path_buf(), "python -X utf8 scripts/check-adr-lines.py")),
+        Action::UpdateAll => run(ps_spec(root, "Update all enabled modules", r"project\sync\sync.ps1", &["update-all", "-Fetch"])),
+        Action::BuildFast => run(ps_spec(root, "Fast build enabled plugins", r"project\sync\sync.ps1", &["build", "-Fast"])),
         Action::BuildPlugins => run(ps_spec(root, "Build all plugins (payload)", r"scripts\build-plugins.ps1", &[])),
         Action::BuildAll => run(ps_spec(root, "Full release build", r"scripts\build-all.ps1", &[])),
         Action::BuildLauncher => run(cmd_spec("Build plugin-launcher", "cargo", vec!["build".into(), "--release".into(), "--locked".into(), "-p".into(), "plugin-launcher".into()], root.to_path_buf(), "cargo build --release --locked -p plugin-launcher")),

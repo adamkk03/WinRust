@@ -22,8 +22,14 @@ pub fn draw(
                 if theme::accent_button(ui, "ADR-0001 Line Check", CYAN).clicked() {
                     actions.push(Action::AdrCheck);
                 }
-                if theme::accent_button(ui, "Build Plugins -> payload\\", GREEN).clicked() {
+                if theme::accent_button(ui, "Fast Build Enabled", GREEN).on_hover_text("Compile only enabled modules' plugins and refresh payload\\").clicked() {
+                    actions.push(Action::BuildFast);
+                }
+                if ui.button("Build All Plugins").clicked() {
                     actions.push(Action::BuildPlugins);
+                }
+                if ui.button("Update All Modules").on_hover_text("Fetch & update every enabled module from upstream/main, then sync").clicked() {
+                    actions.push(Action::UpdateAll);
                 }
                 if ui.button("Build Launcher").clicked() {
                     actions.push(Action::BuildLauncher);

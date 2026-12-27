@@ -6,7 +6,7 @@ use crate::warnings;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const HOOK_NAMES: [&str; 3] = ["post-commit", "post-merge", "post-rewrite"];
+const HOOK_NAMES: [&str; 4] = ["pre-commit", "post-commit", "post-merge", "post-rewrite"];
 const HOOK_MARKER: &str = "# winrust-multi-module-sync-hook";
 
 const KNOWN_PLUGINS: [(&str, &str, bool); 11] = [
