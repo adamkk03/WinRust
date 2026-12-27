@@ -1,0 +1,14 @@
+# Local mutable module registry (seeded automatically from sync/modules.default.json)
+# Kept untracked so toggling modules in WinRust Dev Tools never dirties synced-main.
+/sync/modules.json
+
+# Throwaway screenshots, probes, and temporary experiment artifacts
+/scratch/*
+!/scratch/README.md
+
+# Transient Windows Sandbox staging & output directories
+/sandbox/
+/modules/*/sandbox/
+/sandbox-enable.txt
+*.tmp
+*.log
