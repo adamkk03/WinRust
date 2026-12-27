@@ -30,6 +30,9 @@ pub(crate) fn wifi_changed() { wake_reads(WIFI_CHANGED); }
 /// A Bluetooth connect/disconnect finished. Ask the current panel for a fresh list.
 pub(crate) fn bt_changed() { wake_reads(BT_CHANGED); }
 
+/// Brightness changed outside Quick Settings: refresh its slider if open.
+pub(crate) fn brightness_changed() { wake_reads(BRIGHTNESS_CHANGED); }
+
 /// Radio presence or state finished refreshing in `quick`: resize and repaint Quick Settings if open.
 pub(crate) fn radios_changed() { wake_reads(RADIOS_CHANGED); }
 
@@ -50,11 +53,17 @@ pub(super) unsafe fn deliver_reads(hw: HWND, k: Kind) {
             redraw = true;
         }
     }
+    if matches!(k, Kind::Quick | Kind::Wifi) {
+        crate::show_wifi();
+    }
     if matches!(k, Kind::Quick | Kind::Wifi) && PASS.with_borrow(|p| p.is_none()) {
         if let Some(n) = network {
             apply_networks(n);
             redraw = true;
         }
+    }
+    if k == Kind::Wifi && winrust_common::portal::update(matches!(net(), Link::NoInternet(_))) {
+        redraw = true;
     }
     if k == Kind::Bt {
         if let Ok(mut n) = BT_NOTE.lock() && let Some(msg) = n.take() {
@@ -81,6 +90,11 @@ pub(super) unsafe fn deliver_reads(hw: HWND, k: Kind) {
             BT_READY.set(true);
             redraw = true;
         }
+    } else if k == Kind::Quick && let Some(snap) = bt_snap {
+        // The Quick Settings Bluetooth tile shows the connected device name(s) without opening the Bluetooth panel.
+        BT_ON.set(snap.on);
+        BT_DEVS.set(snap.devs);
+        redraw = true;
     }
     if redraw {
         resize_state_panel(hw, k);
@@ -100,7 +114,7 @@ pub(super) unsafe fn deliver_reads(hw: HWND, k: Kind) {
             SCAN_NETWORKS.set(false);
         }
     }
-    if k == Kind::Bt {
+    if matches!(k, Kind::Bt | Kind::Quick) {
         BT_READ.with_borrow_mut(|slot| slot.start(generation, read_bt, wake));
     }
 }

@@ -1,13 +1,26 @@
+pub(crate) mod smart;
+mod session;
+use session::sizes;
+pub(crate) use session::{fill_known_sizes, forget_sizes, remember_size};
+
 use super::*;
-use super::local::{Listed, scan_dir, walkable, wide_path};
+use super::local::{Listed, scan_dir, scan_entries, walkable, wide_path};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire}}};
+
+// Navigating or closing an Explorer test window cancels all walks in this process.
+// Serialize those tests with the live NTFS tests, which also share a volume journal.
+#[cfg(test)]
+pub(crate) static SIZE_TEST: Mutex<()> = Mutex::new(());
 
 static DIRSIZE_GEN: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn dir_size_era() -> u32 { DIRSIZE_GEN.load(Relaxed) }
 
-pub(crate) fn cancel_dir_sizes() { DIRSIZE_GEN.fetch_add(1, Relaxed); }
+pub(crate) fn cancel_dir_sizes() {
+    DIRSIZE_GEN.fetch_add(1, Relaxed);
+    smart::clear_previews();
+}
 
 pub(crate) const AUTO_SIZE_MAX_DIRS: usize = 5_000;
 pub(super) const MAX_QUEUED_CHUNKS: usize = 128;
@@ -32,7 +45,8 @@ pub(super) fn can_spill(pending_len: usize, idle: usize, queued_chunks: usize) -
     pending_len >= SPILL && idle > 0 && queued_chunks < MAX_QUEUED_CHUNKS
 }
 
-struct InFlight { era: u32, active: HashMap<String, (u64, bool)> }
+struct Work { time: u64, capped: bool, running: bool }
+struct InFlight { era: u32, active: HashMap<String, Work> }
 
 fn inflight() -> &'static Mutex<InFlight> {
     static ACTIVE: OnceLock<Mutex<InFlight>> = OnceLock::new();
@@ -46,18 +60,24 @@ pub(super) fn claim_inflight(era: u32, name: &str, time: u64, capped: bool) -> b
         st.active.clear();
     }
     match st.active.get(name) {
-        Some(&(cur_time, cur_capped)) if cur_time == time && (cur_capped == capped || !cur_capped) => return false,
+        Some(w) if w.time == time && (w.capped == capped || !w.capped) => return false,
         _ => {}
     }
-    st.active.insert(name.to_string(), (time, capped));
+    st.active.insert(name.to_owned(), Work { time, capped, running: true });
     true
 }
 
 pub(super) fn clear_inflight(era: u32, name: &str, time: u64, capped: bool) {
     let Ok(mut st) = inflight().lock() else { return };
-    if st.era == era && st.active.get(name) == Some(&(time, capped)) {
+    if st.era == era && st.active.get(name).is_some_and(|w| w.time == time && w.capped == capped) {
         st.active.remove(name);
     }
+}
+
+/// A capped scan that gave up remains blocked until F5. A live one gets
+/// another pass if an edit arrived before it finished.
+pub(crate) fn folder_size_running(era: u32, name: &str, time: u64) -> bool {
+    inflight().try_lock().map_or(true, |s| s.era == era && s.active.get(name).is_some_and(|w| w.running && w.time == time))
 }
 
 pub(super) struct Flight { pub(super) era: u32, pub(super) name: String, pub(super) time: u64, pub(super) capped: bool }
@@ -65,6 +85,8 @@ pub(super) struct Flight { pub(super) era: u32, pub(super) name: String, pub(sup
 impl Drop for Flight {
     fn drop(&mut self) {
         if !self.capped { clear_inflight(self.era, &self.name, self.time, false); }
+        else if let Ok(mut s) = inflight().lock() && s.era == self.era
+            && let Some(w) = s.active.get_mut(&self.name) && w.time == self.time && w.capped { w.running = false; }
     }
 }
 
@@ -81,7 +103,7 @@ struct Agg {
 
 /// The jobs of the folder-size walkers: one folder row to start, or a bundle of directories a busy walker handed over.
 enum Job {
-    Root { flight: Flight, hw: usize, dir: Arc<PathBuf>, max_dirs: Option<usize> },
+    Root { flight: Flight, hw: usize, dir: Arc<PathBuf>, max_dirs: Option<usize>, use_index: bool },
     Chunk { agg: Arc<Agg>, dirs: Vec<Vec<u16>> },
 }
 
@@ -93,44 +115,21 @@ struct Pool { q: Mutex<WorkQueue>, cv: Condvar }
 /// Program Files) is shared by all four, while a small folder finishes in one go.
 pub(super) const SPILL: usize = 24;
 
-/// Folder sizes found this session, by folder path: (the folder's write time ticks when it was walked, its bytes).
-/// A tab or folder opened again shows the size at once; a folder whose write time moved is walked again.
-static SIZES: OnceLock<Mutex<HashMap<PathBuf, (u64, u64)>>> = OnceLock::new();
-
-fn sizes() -> &'static Mutex<HashMap<PathBuf, (u64, u64)>> {
-    SIZES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Fills in the folder sizes found earlier this session for the folder rows of `dir` (before they are sorted).
-pub(crate) fn fill_known_sizes(dir: &Path, rows: &mut [Row]) {
-    let Ok(sizes) = sizes().lock() else { return };
-    if sizes.is_empty() { return; }
-    for r in rows.iter_mut().filter(|r| r.dir && !r.hdr && r.size == SIZE_UNKNOWN) {
-        if let Some(&(then, bytes)) = sizes.get(&crate::exact::row_path(dir, &r.name)) {
-            if then == r.time { r.size = bytes; }
-        }
-    }
-}
-
-/// Remembers a folder size that arrived from a walker, with the write time ticks the row was read with.
-pub(crate) fn remember_size(path: &Path, time: u64, bytes: u64) {
-    if time == 0 { return; } // no time on the row: nothing to check a later listing against
-    if let Ok(mut sizes) = sizes().lock() { sizes.insert(path.to_path_buf(), (time, bytes)); }
-}
-
 /// True when `dir` is a local folder where folder size walks make sense.
 pub(crate) fn can_calc_folder_sizes(dir: &Path) -> bool {
-    !desk() && !this_pc(dir) && !sh::is_portable(&dir.to_path_buf())
+    !desk() && !no_folder(dir) && !sh::is_portable(&dir.to_path_buf())
         && !dir.to_string_lossy().starts_with(r"\\") && zipx::split_zip(dir).is_none()
 }
 
-/// Fills the Size column of `items` `(name, time)` in `dir` with four background walkers.
+/// Fills the Size column of `items` `(name, time)` in `dir` with the selected strategy.
 /// `max_dirs` caps auto-walks so huge trees bail out blank instead of saturating disk I/O.
-/// Shortcut: walks with FindFirstFileEx (no MFT, no cache); a spinning HDD is skipped so walking folders does
+/// The default walks with FindFirstFileEx (no MFT, no cache); a spinning HDD is skipped so walking folders does
 /// not saturate mechanical disks with recursive seeks.
 pub(crate) fn folder_sizes(h: HWND, dir: PathBuf, items: Vec<(String, u64)>, max_dirs: Option<usize>) {
     // a running copy or delete job is using the disks: do not add folder-size walks on top of it
-    if items.is_empty() || !can_calc_folder_sizes(&dir) || jobs::busy() { return; }
+    if items.is_empty() || !can_calc_folder_sizes(&dir) { return; }
+    if smart::enabled() { return smart::schedule(h, dir, items, max_dirs); }
+    if jobs::busy() { return; }
     static DIRSIZE_POOL: OnceLock<Arc<Pool>> = OnceLock::new();
     let pool = DIRSIZE_POOL.get_or_init(|| {
         let pool = Arc::new(Pool { q: Mutex::new(WorkQueue { roots: VecDeque::new(), chunks: VecDeque::new(), idle: 0 }), cv: Condvar::new() });
@@ -153,12 +152,20 @@ pub(crate) fn folder_sizes(h: HWND, dir: PathBuf, items: Vec<(String, u64)>, max
                     };
                     let mut budget = 32;
                     match job {
-                        Job::Root { flight, hw, dir, max_dirs } => {
+                        Job::Root { flight, hw, dir, max_dirs, use_index } => {
                             if dir_size_era() != flight.era { continue; }
-                            // Probing the volume can block. Keep it off the UI thread.
-                            if jobs::seek_penalty(&dir) { continue; }
                             let folder = dir.join(&flight.name);
-                            if !walkable(&folder) { continue; }
+                            if use_index {
+                                if !walkable(&folder) { continue; }
+                                if let Some(size) = lookup_size(&folder) {
+                                    if dir_size_era() != flight.era { continue; }
+                                    post_size(flight.era, hw, &flight.name, flight.time, size);
+                                    continue;
+                                }
+                            }
+                            // Probing the volume can block. Keep it off the UI thread and skip HDDs before stat-ing subfolders.
+                            if jobs::seek_penalty(&dir) { continue; }
+                            if !use_index && !walkable(&folder) { continue; }
                             let era = flight.era;
                             let (bytes, subs) = match scan_dir(&wide_path(&folder), &mut budget, &|| dir_size_era() != era) {
                                 Listed::Ok(bytes, subs) => (bytes, subs),
@@ -182,10 +189,11 @@ pub(crate) fn folder_sizes(h: HWND, dir: PathBuf, items: Vec<(String, u64)>, max
     let dir = Arc::new(dir);
     let era = dir_size_era();
     let capped = max_dirs.is_some();
+    let use_index = winrust_common::reg::get_dword(r"HKCU\Software\WinRust\Enhancements", "IndexSizes") == Some(1);
     let mut queued = Vec::new();
     for (name, time) in items {
         if claim_inflight(era, &name, time, capped) {
-            queued.push(Job::Root { flight: Flight { era, name, time, capped }, hw: h as usize, dir: dir.clone(), max_dirs });
+            queued.push(Job::Root { flight: Flight { era, name, time, capped }, hw: h as usize, dir: dir.clone(), max_dirs, use_index });
         }
     }
     if queued.is_empty() { return; }
@@ -238,5 +246,60 @@ fn finish(agg: &Agg) {
 
 /// Hands a folder size to the UI thread (`WM_DIRSIZE`); the window frees the box. If the window is gone, free it here.
 fn post_size(era: u32, hw: usize, name: &str, time: u64, bytes: u64) {
+    // Completed automatic walks can be queued again for a descendant edit.
+    clear_inflight(era, name, time, true);
     let _ = wm::DIRSIZE.post(hw as isize, (era, name.to_string(), time, bytes));
+}
+
+fn lookup_size(path: &std::path::Path) -> Option<u64> {
+    let results = crate::everything::query(&format!("folder:wfn:\"{}\"", path.to_str()?), 1, true, 1)?;
+    matching_size(path, results)
+}
+
+fn matching_size(path: &std::path::Path, results: crate::everything::Results) -> Option<u64> {
+    if results.total != 1 || results.items.len() != 1 { return None; }
+    let (found, size) = results.items.into_iter().next()?;
+    if found != path { return None; }
+    size
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    use std::{env, fs, time::Duration};
+    #[test]
+    fn port_index_rejects_missing_ambiguous_and_unrelated_results() {
+        let path = std::path::Path::new(r"C:\target");
+        let check = |total, found: &str, size| matching_size(path, crate::everything::Results {
+            total, items: vec![(found.into(), size)],
+        });
+        assert_eq!(check(1, r"C:\target", Some(0)), Some(0));
+        assert_eq!(check(1, r"C:\target", None), None);
+        assert_eq!(check(2, r"C:\target", Some(11)), None);
+        assert_eq!(check(1, r"C:\other", Some(11)), None);
+    }
+    #[test]
+    #[ignore = "requires live Everything index"]
+    fn port_live_index() {
+        let root = env::temp_dir().join(format!("wr-index-тест {}", std::process::id()));
+        let folder = root.join("child");
+        let nested = folder.join("nested");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("new.txt");
+        fs::write(&file, b"newest").unwrap();
+        let old = folder.join("old.txt");
+        fs::write(&old, b"old").unwrap();
+        let time = std::time::SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options().write(true).open(&old).unwrap().set_modified(time - Duration::from_secs(100)).unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        let mut size = None;
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(300));
+            size = lookup_size(&folder);
+            if size == Some(9) { break; }
+        }
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(size, Some(9));
+    }
 }

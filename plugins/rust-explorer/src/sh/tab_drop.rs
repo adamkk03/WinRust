@@ -1,11 +1,11 @@
 use std::{cell::RefCell, ffi::c_void, path::PathBuf};
-use windows::{core::*, Win32::{Foundation::*, System::{Com::IDataObject, Ole::*, SystemServices::MODIFIERKEYS_FLAGS}, UI::WindowsAndMessaging::*}};
-use super::{drop_util::{hdrop_paths, create_shortcut}, drop::{to_do, transfer}};
+use windows::{core::*, Win32::{Foundation::*, System::{Com::IDataObject, Ole::*, SystemServices::{MK_RBUTTON, MODIFIERKEYS_FLAGS}}, UI::WindowsAndMessaging::*}};
+use super::{drop_util::{ask, hdrop_paths, create_shortcut}, drop::{from_bin, restore_dropped, to_do, transfer}};
 
 /// Files dropped onto a tab go into that tab's folder; held over another tab for a moment, that tab opens, so they
 /// can be dropped into its list (or a second window's) instead.
 #[implement(IDropTarget)]
-struct TabDrop { main: isize, chrome: isize, dragged: RefCell<Vec<PathBuf>> }
+struct TabDrop { main: isize, chrome: isize, dragged: RefCell<Vec<PathBuf>>, right: std::cell::Cell<bool> }
 
 thread_local! { static OVER: std::cell::Cell<Option<(usize, std::time::Instant)>> = const { std::cell::Cell::new(None) }; }
 
@@ -45,6 +45,7 @@ impl TabDrop {
 impl IDropTarget_Impl for TabDrop_Impl {
     fn DragEnter(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
         *self.dragged.borrow_mut() = o.ok().and_then(hdrop_paths).unwrap_or_default();
+        self.right.set(k.contains(MK_RBUTTON));
         unsafe { *e = self.over(k, pt, *e) };
         Ok(())
     }
@@ -56,6 +57,11 @@ impl IDropTarget_Impl for TabDrop_Impl {
         unsafe { *e = DROPEFFECT_NONE };
         let Some((_, to)) = self.target(pt) else { return Ok(()) };
         let paths = hdrop_paths(o.ok()?)?;
+        if from_bin(&paths) { return restore_dropped(self.main, &paths, &to); } // as in the list: `e` says none, the source deletes nothing
+        if self.right.get() {
+            unsafe { *e = ask(self.main, o.ok()?, &paths, pt, allowed, &to)? };
+            return Ok(());
+        }
         if crate::drop_effect::shortcut(k.0, allowed.0) == DROPEFFECT_LINK.0 {
             let mut made = false;
             for p in &paths {
@@ -75,16 +81,13 @@ impl IDropTarget_Impl for TabDrop_Impl {
         let copy = eff == DROPEFFECT_COPY;
         let paths: Vec<PathBuf> = to_do(paths, &to, copy).into_iter().filter(|p| !to.starts_with(p)).collect();
         if paths.is_empty() || eff == DROPEFFECT_NONE { return Ok(()); }
-        if crate::undo::shell_paste(self.main as *mut c_void, !copy, &paths, &to) {
-            unsafe { *e = eff };
-        }
-        unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), WM_APP, WPARAM(0), LPARAM(0)); }
+        unsafe { *e = super::drop_async::dispatch_drop(self.main, o.ok().ok(), paths, to, !copy, eff, crate::actions::AfterTransfer::Refresh) };
         Ok(())
     }
 }
 
 pub fn register_tab_drop(chrome: *mut c_void, main: isize) -> Result<()> {
-    let t: IDropTarget = TabDrop { main, chrome: chrome as isize, dragged: Default::default() }.into();
+    let t: IDropTarget = TabDrop { main, chrome: chrome as isize, dragged: Default::default(), right: Default::default() }.into();
     unsafe { RegisterDragDrop(HWND(chrome), &t) }
 }
 

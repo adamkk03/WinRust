@@ -21,6 +21,44 @@ mod nav_tests {
         assert_eq!(clamp_nav_w(480, 761, 1.0), 441); // leaves 320 DIP for the file list
         assert_eq!(clamp_nav_w(400, 1522, 2.0), 400); // 1522px at 200% DPI = 761 DIP
     }
+
+    #[test]
+    fn pins_and_favorites_have_separate_drag_ranges_and_gaps() {
+        use super::{FAVORITES, FAVORITE_GLYPH, NAVSCROLL, NavItem, PIN_COUNT, drag_gap, drag_range, set_dpi};
+        use super::nav_pins::NAV;
+        let _spacing = crate::compact::TESTING.lock().unwrap_or_else(|e| e.into_inner());
+        set_dpi(96);
+        NAVSCROLL.set(0);
+        let item = |path: &str, glyph: &'static str| NavItem { title: path.into(), path: path.into(), glyph, cap: None, sec: None };
+        NAV.with_borrow_mut(|n| *n = vec![
+            item("", ""), // 0: Quick access heading
+            item(r"C:\Users\me", "\u{E80F}"), // 1: Home
+            item(r"C:\Desktop", "\u{E7F4}"), // 2: pin 0
+            item(r"C:\Downloads", "\u{E896}"), // 3: pin 1
+            item(FAVORITES, "\u{E70D}"), // 4: Favorites toggle
+            item(r"C:\Work", FAVORITE_GLYPH), // 5: fav 0
+            item(r"C:\Docs", FAVORITE_GLYPH), // 6: fav 1
+            item(r"C:\Art", FAVORITE_GLYPH), // 7: fav 2
+        ]);
+        PIN_COUNT.set(2);
+        assert_eq!(drag_range(0), None);
+        assert_eq!(drag_range(1), None);
+        assert_eq!(drag_range(2), Some(2..4));
+        assert_eq!(drag_range(3), Some(2..4));
+        assert_eq!(drag_range(4), None);
+        assert_eq!(drag_range(5), Some(5..8));
+        assert_eq!(drag_range(7), Some(5..8));
+        // Gap 0 above first favorite, 1 between first and second, 3 below last
+        let y_fav0 = 8 + 32 + 34 * 4; // top padding + heading + Home + 2 pins + Favorites row
+        assert_eq!(drag_gap(y_fav0, 5..8), 0);
+        assert_eq!(drag_gap(y_fav0 + 17, 5..8), 1);
+        assert_eq!(drag_gap(y_fav0 + 34 * 3, 5..8), 3);
+        // Single favorite is not draggable
+        NAV.with_borrow_mut(|n| n.truncate(6));
+        assert_eq!(drag_range(5), None);
+        NAV.with_borrow_mut(|n| n.clear());
+        PIN_COUNT.set(0);
+    }
 }
 
 #[cfg(test)]
@@ -35,6 +73,7 @@ mod rename_tests {
         assert_eq!(stem_utf16_len("README", false), 6);
         assert_eq!(stem_utf16_len("v0.8.3", true), 6);
         assert_eq!(stem_utf16_len("新建文档.txt", false), 4);
+        assert_eq!(stem_utf16_len(r"C:\v1.0\report.pdf", false), 6); // a search hit
     }
 
     #[test]
@@ -53,31 +92,39 @@ mod column_tests {
     use super::*;
 
     #[test]
+    fn a_folder_is_not_inside_one_whose_name_it_starts_with() {
+        for (dir, root) in [(r"c:\work", r"c:\work"), (r"c:\work\a", r"c:\work"), (r"c:\work", r"c:\"), (RECENT, RECENT)] {
+            assert!(is_inside(dir, root), "{dir} / {root}");
+        }
+        assert!(!is_inside(r"c:\work2", r"c:\work"));
+        assert!(!is_inside(r"c:\", r"c:\work"));
+    }
+
+    #[test]
     fn detail_columns_fit_their_content_and_name_takes_the_rest() {
         // a wide list: the detail columns keep their wanted widths, Name gets the rest
-        assert_eq!(column_widths(900, [120, 80, 60], [100, 60, 50], 200), [640, 120, 80, 60]);
+        assert_eq!(column_widths(900, [120, 80, 60], [100, 60, 50], 200, [2, 0, 1]), [640, 120, 80, 60]);
         // a narrow list: the detail columns shrink toward their header widths, Name stays usable
-        let w = column_widths(420, [120, 80, 60], [100, 60, 50], 200);
+        let w = column_widths(420, [120, 80, 60], [100, 60, 50], 200, [2, 0, 1]);
         assert_eq!(w[0], 200);
         assert!(w[1] >= 100 && w[1] <= 120);
         assert!(w[2] >= 60 && w[2] <= 80);
         assert!(w[3] >= 50 && w[3] <= 60);
         assert_eq!(w.iter().sum::<i32>(), 420, "the columns fit the list exactly");
         // rounding up: both detail columns round up and would be one pixel too wide without settling
-        let w = column_widths(411, [101, 61, 50], [100, 60, 50], 200);
+        let w = column_widths(411, [101, 61, 50], [100, 60, 50], 200, [2, 0, 1]);
         assert_eq!(w, [200, 100, 61, 50]);
         assert_eq!(w.iter().sum::<i32>(), 411, "rounding never makes the columns wider than the list");
-        // narrower than Name plus the headers: Name keeps its minimum, the headers share the room left
-        let w = column_widths(300, [120, 80, 60], [100, 60, 50], 200);
-        assert_eq!(w, [200, 48, 29, 23]);
-        assert_eq!(w.iter().sum::<i32>(), 300);
+        // narrower than Name plus the headers: no column is cut, the type goes first, then the date, then the size
+        assert_eq!(column_widths(409, [120, 80, 60], [100, 60, 50], 200, [2, 0, 1]), [259, 100, 0, 50]);
+        assert_eq!(column_widths(349, [120, 80, 60], [100, 60, 50], 200, [2, 0, 1]), [239, 0, 60, 50], "the type fits where the date does not");
+        assert_eq!(column_widths(300, [120, 80, 60], [100, 60, 50], 200, [2, 0, 1]), [250, 0, 0, 50]);
+        assert_eq!(column_widths(349, [120, 80, 60], [100, 60, 50], 200, [0, 2, 1]), [249, 100, 0, 0], "drives: the free space stays longest");
+        assert_eq!(column_widths(249, [120, 80, 60], [100, 60, 50], 200, [2, 0, 1]), [249, 0, 0, 0]);
         // narrower than Name itself: Name takes the whole list
-        let w = column_widths(150, [120, 80, 60], [100, 60, 50], 200);
+        let w = column_widths(150, [120, 80, 60], [100, 60, 50], 200, [2, 0, 1]);
         assert_eq!(w, [150, 0, 0, 0]);
-        // room left for Name below its minimum: Name keeps that room, the headers share the rest
-        let w = column_widths(150, [120, 80, 60], [100, 60, 50], 100);
-        assert_eq!(w, [100, 24, 15, 11]);
-        assert_eq!(w.iter().sum::<i32>(), 150);
+        assert_eq!(column_widths(150, [120, 80, 60], [100, 60, 50], 100, [2, 0, 1]), [100, 0, 0, 50]);
     }
 
     #[test]
@@ -165,7 +212,7 @@ mod heading_tests {
             let gl = ImageList_Create(thumb(), thumb(), ILC_COLOR32, 4, 4);
             SendMessageW(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, gl as isize);
             ST.with_borrow_mut(|st| st.groups = vec!["Today".into(), "Yesterday".into()]);
-            ST.with_borrow_mut(|st| st.rows = (0..400).map(|i| crate::Row { name: format!("f{i}"), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false, grp: i / 200 }).collect());
+            ST.with_borrow_mut(|st| st.rows = (0..400).map(|i| crate::Row { display_date: None, name: format!("f{i}"), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false, grp: i / 200 }).collect());
             let paint = || {
                 let screen = GetDC(ptr::null_mut());
                 let dc = CreateCompatibleDC(screen);
@@ -197,12 +244,79 @@ mod heading_tests {
             assert_eq!((origin(), mark(None)), (was, 7), "the same items stay");
             ST.with_borrow_mut(|st| st.rows[399].name = "new".into());
             fill_icon_groups(list, true);
-            assert_eq!((origin(), mark(None)), (was, 0), "a changed folder is filled again, in place");
+            assert_eq!((origin(), mark(None)), (was, 7), "the other items stay when one changed");
+            let text = |i: usize| {
+                let mut b = [0u16; 32];
+                let mut it: LVITEMW = std::mem::zeroed();
+                (it.pszText, it.cchTextMax) = (b.as_mut_ptr(), 32);
+                SendMessageW(list, LVM_GETITEMTEXTW, i, &mut it as *mut _ as isize);
+                crate::wstr(b.as_ptr())
+            };
+            let top = |i: usize| { let mut p = POINT { x: 0, y: 0 }; SendMessageW(list, LVM_GETITEMPOSITION, i, &mut p as *mut _ as isize); (p.y, p.x) };
+            assert_eq!(text(399), "new");
+            // the first file of Yesterday was changed today: it leads Today, and an older group appears
+            ST.with_borrow_mut(|st| { let mut r = st.rows.remove(200); r.grp = 0; st.rows.insert(0, r); });
+            fill_icon_groups(list, true);
+            assert_eq!(([0, 1, 200, 201].map(text), SendMessageW(list, LVM_GETITEMCOUNT, 0, 0)), (["f200", "f0", "f199", "f201"].map(String::from), 400));
+            assert!((1..400).all(|i| top(i - 1) < top(i)), "every item stands after the one before it");
+            // a group empties and goes, and comes back
+            let old = ST.with_borrow_mut(|st| st.rows.split_off(201));
+            fill_icon_groups(list, true);
+            assert_eq!((SendMessageW(list, LVM_GETITEMCOUNT, 0, 0), SendMessageW(list, LVM_HASGROUP, 2, 0)), (201, 0));
+            ST.with_borrow_mut(|st| st.rows.extend(old));
+            fill_icon_groups(list, true);
+            assert_eq!(text(399), "new");
+            assert!((1..400).all(|i| top(i - 1) < top(i)));
             fill_icon_groups(list, false);
             assert_eq!(origin(), 0);
             DestroyWindow(h);
             ImageList_Destroy(gl);
             ST.with_borrow_mut(|st| { st.rows.clear(); st.groups.clear(); });
+        }
+    }
+
+    /// A click on a check box adds an item to the selection or takes it out; one beside the box is left to the list (#2759).
+    #[test]
+    fn a_check_box_changes_only_its_item() {
+        unsafe {
+            init_scale();
+            let inst = GetModuleHandleW(ptr::null());
+            let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_POPUP | LVS_REPORT | LVS_OWNERDATA, 0, 0, 800, 500, ptr::null_mut(), ptr::null_mut(), inst, ptr::null());
+            let mut col: LVCOLUMNW = std::mem::zeroed();
+            (col.mask, col.cx) = (LVCF_WIDTH, 700);
+            SendMessageW(list, LVM_INSERTCOLUMNW, 0, &col as *const _ as isize);
+            ST.with_borrow_mut(|st| {
+                (st.main_list, st.thumbs, st.dir) = (list, false, "C:\\x".into());
+                st.rows = (0..3).map(|i| crate::Row { display_date: None, name: format!("f{i}"), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: i == 2, grp: -1 }).collect();
+            });
+            SendMessageW(list, LVM_SETITEMCOUNT, 3, 0);
+            let selected = || [0, 1, 2].map(|i| SendMessageW(list, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) != 0);
+            let at = |i: usize, dx: i32| {
+                let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+                SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
+                POINT { x: r.left + sc(22) + dx, y: (r.top + r.bottom) / 2 }
+            };
+            assert!(!checks::press(list, at(0, 0)), "switched off");
+            checks::set(true);
+            assert!(checks::press(list, at(0, 0)) && checks::press(list, at(1, 0)));
+            assert_eq!(selected(), [true, true, false]);
+            assert!(!checks::press(list, at(0, sc(60))) && !checks::press(list, at(2, 0)), "beside a box, and a group heading");
+            assert!(checks::press(list, at(0, 0)));
+            assert_eq!(selected(), [false, true, false]);
+            // the box in the header takes all, then none; the heading does not count
+            let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+            let mut r: RECT = std::mem::zeroed();
+            SendMessageW(hdr, HDM_GETITEMRECT, 0, &mut r as *mut _ as isize);
+            let over = |dx: i32| POINT { x: r.left + sc(22) + dx, y: (r.top + r.bottom) / 2 };
+            assert!(!checks::press_all(list, hdr, over(sc(60))) && !checks::all_marked(list), "beside the box");
+            assert!(checks::press_all(list, hdr, over(0)) && checks::all_marked(list));
+            assert_eq!(selected()[..2], [true, true]);
+            assert!(checks::press(list, at(1, 0)) && !checks::all_marked(list), "one is missing");
+            assert!(checks::press_all(list, hdr, over(0)) && checks::press_all(list, hdr, over(0)));
+            assert_eq!(selected(), [false; 3]);
+            checks::set(false);
+            DestroyWindow(list);
+            ST.with_borrow_mut(|st| { st.rows.clear(); st.main_list = ptr::null_mut(); });
         }
     }
 
@@ -296,6 +410,8 @@ mod tip_tests {
         assert_eq!(tip_text(VIEW), "Просмотр");
         assert_eq!(tip_text(SIDE), "Панель сведений");
         assert_eq!(tip_text(MORE), "Меню папки");
+        assert_eq!(tip_text(TABS_PREV), "Предыдущие вкладки");
+        assert_eq!(tip_text(TABS_NEXT), "Следующие вкладки");
         assert_eq!(tip_text(PLUS), "Новая вкладка");
         assert_eq!(tip_text(CMD), "Вырезать");
         assert_eq!(tip_text(CMD + 1), "Копировать");
@@ -307,6 +423,14 @@ mod tip_tests {
         assert_eq!(tip_text(TAB), "");
         assert_eq!(tip_text(CRUMB), "");
         assert_eq!(tip_text(CLOSE), "");
+    }
+
+    #[test]
+    fn a_tab_says_which_folder_it_is() {
+        ST.with_borrow_mut(|st| st.tabs = [r"C:\work\src", crate::THIS_PC, r"D:\old\src"].map(|d| crate::Tab::new(d.into())).into());
+        assert_eq!([0, 1, 2, 3].map(|i| tip_of(TAB + i)), [r"C:\work\src", "", r"D:\old\src", ""]);
+        assert_eq!((tip_of(CLOSE), tip_of(NONE)), (String::new(), String::new()));
+        ST.with_borrow_mut(|st| st.tabs.clear());
     }
 
     #[test]
@@ -330,7 +454,8 @@ mod tip_tests {
         assert_eq!(box_of(key_rect(&l, NEW)), box_of(Some(l.new)));
         assert_eq!(box_of(key_rect(&l, MORE)), box_of(Some(l.more)));
         assert_eq!(box_of(key_rect(&l, CMD + 2)), box_of(l.cmds.get(2).copied()));
-        assert_eq!(box_of(key_rect(&l, TAB)), None);
+        assert_eq!(box_of(key_rect(&l, TAB)), box_of(Some(l.tabs[0])));
+        assert_eq!(box_of(key_rect(&l, TAB + 1)), None);
         assert_eq!(box_of(key_rect(&l, CMD_END)), None);
     }
 
@@ -364,25 +489,76 @@ mod new_button_tests {
     use super::*;
 
     #[test]
+    fn address_row_tracks_width_and_dpi() {
+        for dpi in [96, 120, 144, 192] {
+            set_dpi(dpi);
+            for dir in [r"C:\Users", THIS_PC] {
+                ST.with_borrow_mut(|st| st.dir = PathBuf::from(dir));
+                let boundary = sc(1100);
+                for cw in [sc(520), sc(760), boundary - 1] {
+                    let l = layout(cw, 3);
+                    assert_eq!((l.pill.left, l.pill.right), (sc(12), cw - sc(12)));
+                    assert!(l.pill.top > l.search.bottom);
+                    assert_eq!(l.pill.bottom - l.pill.top, sc(36));
+                    assert_eq!(l.pill.bottom + sc(8), chrome_height(cw));
+                }
+                let wide = layout(boundary, 3);
+                assert_eq!(wide.pill.top, wide.search.top);
+                assert!(wide.pill.right < wide.search.left);
+                assert_eq!(chrome_height(boundary), sc(CHROME_H));
+            }
+        }
+        set_dpi(96);
+    }
+
+    #[test]
+    fn compact_toolbar_keeps_buttons_separate_and_clickable() {
+        ST.with_borrow_mut(|st| st.dir = PathBuf::from(r"C:\Users"));
+        for dpi in [96, 120, 144, 192] {
+            set_dpi(dpi);
+            for width in [150, 220, 260, 300, 340, 420, 449, 450, 760, 900, 980, 1099, 1100] {
+                let cw = sc(width);
+                let l = layout(cw, 1);
+                assert!(l.more.right > l.more.left && l.back.right > l.back.left);
+                if width < 340 { assert_eq!(l.new.right, 0); }
+                for (i, r) in l.cmds.iter().enumerate() {
+                    assert!(r.left >= l.new.right.max(l.reload.right) && r.right < l.search.left);
+                    assert_eq!(hit(&l, (r.left + r.right) / 2, (r.top + r.bottom) / 2), CMD + i as i32);
+                }
+                let mut end = 0;
+                for (key, r) in [(BACK, l.back), (FWD, l.fwd), (UP, l.up), (RELOAD, l.reload),
+                    (NEW, l.new), (SEARCH, l.search), (VIEW, l.view), (SIDE, l.side), (MORE, l.more)] {
+                    if r.right == r.left { continue; }
+                    assert!(r.left >= end && r.right <= cw);
+                    assert_eq!(hit(&l, (r.left + r.right) / 2, (r.top + r.bottom) / 2), key);
+                    end = r.right;
+                }
+            }
+        }
+        set_dpi(96);
+    }
+
+    #[test]
     fn new_button_sits_between_reload_and_the_command_buttons() {
         set_dpi(96);
         ST.with_borrow_mut(|st| st.dir = PathBuf::from(r"C:\Users"));
         let l = layout(sc(900), 1);
         assert!(l.new.right > l.new.left, "the New button is shown in a folder");
         assert!(l.new.left >= l.reload.right);
-        assert_eq!(l.cmds.len(), 5);
+        assert_eq!(l.cmds.len(), CMD_GLYPHS.len());
         assert!(l.new.right <= l.cmds[0].left);
         assert!(l.cmds.windows(2).all(|p| p[0].right <= p[1].left));
-        assert!(l.cmds[4].right <= l.pill.left);
+        assert!(l.cmds[6].right < l.search.left && l.pill.top > l.search.bottom);
         assert!(l.pill.right - l.pill.left >= sc(120), "the address pill keeps a usable width");
-        let wide = layout(sc(980), 1);
-        assert_eq!(wide.cmds.len(), 7, "the PowerShell buttons need a wider window");
-        assert!(wide.cmds[6].right <= wide.pill.left && wide.pill.right - wide.pill.left >= l.pill.right - l.pill.left);
+        let wide = layout(sc(770), 1);
+        assert_eq!(wide.cmds.len(), 7, "all commands fit above the address row");
+        assert!(wide.cmds[6].right < wide.search.left && wide.pill.top > wide.search.bottom);
         let narrow = layout(sc(700), 1);
-        assert!(narrow.cmds.is_empty() && narrow.new.right > narrow.new.left);
-        assert!(narrow.pill.left >= narrow.new.right);
+        assert!(narrow.cmds.len() >= 5 && narrow.new.right > narrow.new.left);
+        assert!(narrow.pill.top > narrow.new.bottom);
         ST.with_borrow_mut(|st| st.dir = PathBuf::from(THIS_PC));
         let pc = layout(sc(1000), 1);
+        assert!(pc.cmds.is_empty());
         assert_eq!((pc.new.left, pc.new.right), (0, 0), "no New button in This PC");
     }
 }
@@ -443,5 +619,162 @@ mod friendly_date_tests {
         let old = 126_000_000_000_000_000; // a 2000s FILETIME
         assert_eq!(friendly_date(old), date_text(old));
         assert_eq!(friendly_date(0), "");
+    }
+}
+
+#[cfg(test)]
+mod tab_overflow_tests {
+    use super::*;
+
+    fn set_tabs(n: usize, active: usize) {
+        ST.with_borrow_mut(|st| {
+            st.tabs = (0..n).map(|i| crate::Tab::new(PathBuf::from(format!(r"C:\tab-{i}")))).collect();
+            st.active = active.min(n.saturating_sub(1));
+        });
+    }
+
+    #[test]
+    fn tab_bar_preserves_normal_geometry_when_tabs_fit() {
+        for dpi in [96, 120, 144, 192] {
+            set_dpi(dpi);
+            reset_tab_scroll();
+            for (width_dip, n) in [(790, 1), (790, 5), (790, 15), (1200, 1), (1200, 10), (150, 1), (150, 2)] {
+                let cw = sc(width_dip);
+                set_tabs(n, 0);
+                let l = layout(cw, n);
+                let tw = ((cw - sc(12) * 2 - sc(36)) / n as i32 - sc(4)).clamp(sc(44), sc(220));
+                assert_eq!((l.tab_first, l.tab_visible), (0, n), "dpi={dpi} w={width_dip} n={n}");
+                assert_eq!((l.tabs_prev.right, l.tabs_next.right), (0, 0));
+                assert!(!l.can_prev() && !l.can_next());
+                for i in 0..n {
+                    let left = sc(12) + i as i32 * (tw + sc(4));
+                    assert_eq!((l.tabs[i].left, l.tabs[i].right), (left, left + tw));
+                }
+                let px = l.tabs[n - 1].right + sc(4);
+                assert_eq!((l.plus.left, l.plus.right), (px, px + sc(26)));
+                assert!(l.plus.right <= cw - sc(12));
+            }
+        }
+        set_tabs(0, 0);
+        reset_tab_scroll();
+        set_dpi(96);
+    }
+
+    #[test]
+    fn tab_overflow_keeps_plus_reachable_and_disjoint_across_widths_counts_and_dpi() {
+        for dpi in [96, 120, 144, 168, 192] {
+            set_dpi(dpi);
+            for width_dip in [0, 40, 80, 120, 150, 220, 300, 400, 520, 760, 790, 900, 1200] {
+                let cw = sc(width_dip);
+                for n in [0, 1, 2, 3, 15, 16, 17, 30, 120] {
+                    let actives: &[usize] = if n == 0 { &[0] } else if n == 1 { &[0] } else { &[0, n / 2, n - 1] };
+                    for &active in actives {
+                        reset_tab_scroll();
+                        set_tabs(n, active);
+                        let l = layout(cw, n);
+                        assert_eq!((l.tabs.len(), l.close.len()), (n, n));
+                        if cw == 0 {
+                            assert_eq!(l.plus.right, 0);
+                            continue;
+                        }
+                        assert!(l.plus.left >= 0 && l.plus.right > l.plus.left && l.plus.right <= cw, "dpi={dpi} cw={cw} n={n}");
+                        assert_eq!(hit(&l, (l.plus.left + l.plus.right) / 2, (l.plus.top + l.plus.bottom) / 2), PLUS);
+                        let mut parts: Vec<RECT> = Vec::new();
+                        if l.tabs_prev.right > l.tabs_prev.left {
+                            assert_eq!(hit(&l, (l.tabs_prev.left + l.tabs_prev.right) / 2, (l.tabs_prev.top + l.tabs_prev.bottom) / 2), TABS_PREV);
+                            assert_eq!(key_rect(&l, TABS_PREV).map(|r| (r.left, r.right)), Some((l.tabs_prev.left, l.tabs_prev.right)));
+                            parts.push(l.tabs_prev);
+                        } else {
+                            assert!(key_rect(&l, TABS_PREV).is_none());
+                        }
+                        let mut shown = 0usize;
+                        for (i, (&t, &c)) in l.tabs.iter().zip(&l.close).enumerate() {
+                            if t.right <= t.left {
+                                assert_eq!(c.right, 0, "hidden tab {i} has close rect");
+                                assert!(key_rect(&l, TAB + i as i32).is_none());
+                                continue;
+                            }
+                            shown += 1;
+                            parts.push(t);
+                            if c.right > c.left {
+                                assert!(c.left >= t.left && c.right <= t.right && c.top >= t.top && c.bottom <= t.bottom, "close out of tab: dpi={dpi} cw={cw} n={n} i={i}");
+                                if n > 1 {
+                                    assert_eq!(hit(&l, (c.left + c.right) / 2, (c.top + c.bottom) / 2), CLOSE + i as i32);
+                                }
+                            }
+                            assert_eq!(hit(&l, t.left + 1, (t.top + t.bottom) / 2), TAB + i as i32);
+                        }
+                        assert_eq!(shown, l.tab_visible);
+                        if l.tabs_next.right > l.tabs_next.left {
+                            assert_eq!(hit(&l, (l.tabs_next.left + l.tabs_next.right) / 2, (l.tabs_next.top + l.tabs_next.bottom) / 2), TABS_NEXT);
+                            assert_eq!(key_rect(&l, TABS_NEXT).map(|r| (r.left, r.right)), Some((l.tabs_next.left, l.tabs_next.right)));
+                            parts.push(l.tabs_next);
+                        } else {
+                            assert!(key_rect(&l, TABS_NEXT).is_none());
+                        }
+                        parts.push(l.plus);
+                        // All visible tab-row items stay within [0, cw] and are strictly pairwise disjoint left-to-right.
+                        let mut prev_right = 0;
+                        for r in parts {
+                            assert!(r.left >= prev_right && r.right > r.left && r.right <= cw, "overlap or clip: dpi={dpi} cw={cw} n={n} prev_right={prev_right} r=({}, {})", r.left, r.right);
+                            prev_right = r.right;
+                        }
+                        if n > 0 && l.tab_visible > 0 {
+                            assert!(l.tabs[active].right > l.tabs[active].left, "active {active} hidden at dpi={dpi} cw={cw} n={n}");
+                        }
+                    }
+                }
+            }
+        }
+        set_tabs(0, 0);
+        reset_tab_scroll();
+        set_dpi(96);
+    }
+
+    #[test]
+    fn narrow_active_tab_keeps_caption_space_before_the_close_button() {
+        for dpi in [96, 120, 144, 168, 192] {
+            set_dpi(dpi);
+            reset_tab_scroll();
+            set_tabs(17, 16);
+            let l = layout(sc(790), 17);
+            let (t, c) = (l.tabs[16], l.close[16]);
+            let (caption, dot) = tab_caption(t, c, true);
+            assert!(!dot);
+            assert!(caption.left >= t.left && caption.right < c.left);
+            assert!(caption.right - caption.left >= sc(14), "dpi={dpi}");
+        }
+        set_tabs(0, 0);
+        reset_tab_scroll();
+        set_dpi(96);
+    }
+
+    #[test]
+    fn scrolled_tabs_preserve_real_ids_for_hit_close_tooltips_and_drops() {
+        set_dpi(96);
+        reset_tab_scroll();
+        set_tabs(120, 115);
+        let l = layout(790, 120);
+        assert!(l.can_prev() && l.can_next());
+        let t = l.tabs[115];
+        let c = l.close[115];
+        assert!(t.right > t.left && c.right > c.left);
+        assert_eq!(hit(&l, t.left + 2, (t.top + t.bottom) / 2), TAB + 115);
+        assert_eq!(hit(&l, (c.left + c.right) / 2, (c.top + c.bottom) / 2), CLOSE + 115);
+        assert_eq!(tip_of(TAB + 115), r"C:\tab-115");
+        assert_eq!(key_rect(&l, TAB + 115).map(|r| (r.left, r.right)), Some((t.left, t.right)));
+        assert!(key_rect(&l, TAB).is_none(), "off-screen tab 0 has no tooltip anchor");
+        // Drop hit-test matches `tab_at` lookup and yields real tab index 115.
+        assert_eq!(l.tabs.iter().position(|r| inside(r, (t.left + t.right) / 2, (t.top + t.bottom) / 2)), Some(115));
+        // Scrolling left with '<' keeps real indices and moves tab 115 further right.
+        let before_first = l.tab_first;
+        assert!(scroll_tabs(-1, 790, 120, 115));
+        let l2 = layout(790, 120);
+        assert_eq!(l2.tab_first, before_first - 1);
+        let first_vis = l2.tab_first;
+        assert_eq!(hit(&l2, l2.tabs[first_vis].left + 2, (t.top + t.bottom) / 2), TAB + first_vis as i32);
+        assert_eq!(tip_of(TAB + first_vis as i32), format!(r"C:\tab-{first_vis}"));
+        set_tabs(0, 0);
+        reset_tab_scroll();
     }
 }

@@ -157,6 +157,11 @@ pub(super) fn icon_sc(v: i32) -> i32 {
     sc((v as f32 * i18n::style::icon_size() as f32 / 100.0).round() as i32).max(1)
 }
 
+/// Network, volume, battery and the tray arrow: the size of the tray icons they stand next to (`v` is for 16 px).
+pub(super) fn status_sc(v: i32) -> i32 {
+    sc((v as f32 * tray::tray_px() as f32 / 16.0).round() as i32).max(1)
+}
+
 pub(super) fn bar_h() -> i32 {
     if mac_dock() {
         return mac::bar_height();
@@ -179,6 +184,11 @@ pub(super) fn net_slot() -> i32 {
     if opt(Opt::NoNet) != 0 { 0 } else { SYS_WIFI }
 }
 
+/// The sound icon's slot, 0 when it is hidden (topbar-no-sound.txt).
+pub(super) fn vol_slot() -> i32 {
+    if opt(Opt::NoSound) != 0 { 0 } else { SYS_VOL }
+}
+
 /// The width of the right group: exactly what paint() draws at those offsets. A wider slot was a hole between the
 /// volume icon and the clock (and a click on empty space opened the battery panel).
 pub(super) fn sys_w() -> i32 {
@@ -186,7 +196,8 @@ pub(super) fn sys_w() -> i32 {
         return unsafe { mac::status().0.w }; // the Oxid dock lays the group out by its symbols' ink
     }
     let devs = if vert() { 0 } else { SYS_DEV * devbat::list().len() as i32 }; // the side bar is too narrow for them
-    sc(lang_slot() + net_slot() + SYS_VOL + SYS_END + devs + if BAT.get().0 >= 0 { SYS_BAT } else { 0 })
+    let pill = net_slot() + vol_slot() + devs + if BAT.get().0 >= 0 { SYS_BAT } else { 0 };
+    sc(lang_slot() + if pill > 0 { pill + SYS_END } else { 0 })
 }
 
 /// Width and height of `s` in the font `f` of `dc`.
@@ -195,11 +206,14 @@ pub(super) unsafe fn text_size(dc: HDC, f: HFONT, s: &str) -> (i32, i32) {
     winrust_common::dwrite::measure_text(dc, s, 0, DT_SINGLELINE | DT_NOPREFIX)
 }
 
-/// The clock cell: the wider of the time and the date in the bar's own fonts (the ones it paints them with), with the
-/// same air on both sides, so a narrow clock ("9:05") and a wide date sit the same in it.
+/// The clock cell: along a horizontal bar, the wider of the time and the date in the bar's own fonts (with equal air on
+/// both sides); along a vertical side bar, the stacked clock height.
 pub(super) fn clock_w() -> i32 {
-    if second::hides().clock {
+    if opt(Opt::NoClock) != 0 || second::hides().clock {
         return 0;
+    }
+    if vert() {
+        return paint::vert_clock_h();
     }
     clock_width_for(mac_dock())
 }

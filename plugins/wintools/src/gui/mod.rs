@@ -9,7 +9,7 @@ pub use windows_sys::Win32::{
 use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
-    UI::HiDpi::GetDpiForSystem,
+    UI::{HiDpi::GetDpiForSystem, Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass}},
 };
 
 /// Resource id of this tool's icon (app.rc), set once by main.
@@ -145,21 +145,49 @@ pub fn apply_icon(h: HWND) {
     set_relaunch_icon(h, id);
 }
 
+/// Added to the virtual key of a Ctrl+Shift shortcut in `keys`.
+pub const SHIFT: u16 = 0x100;
+
+/// The tool opens with the size and place it closed with; the mode or file it starts with has set its size before this.
+fn remember(main: HWND) -> SHOW_WINDOW_CMD {
+    let id = ICON.load(std::sync::atomic::Ordering::Relaxed);
+    let Some(&(tool, ..)) = TOOLS.get(id.wrapping_sub(1)) else { return SW_SHOW };
+    unsafe { SetWindowSubclass(main, Some(closing_proc), CLOSING_ID, id) };
+    winrust_common::window_memory::restore(main, tool)
+}
+
+const CLOSING_ID: usize = 0xC105;
+
+unsafe extern "system" fn closing_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, icon: usize) -> LRESULT {
+    if msg == WM_DESTROY {
+        winrust_common::window_memory::save(h, TOOLS[icon - 1].0);
+        unsafe { RemoveWindowSubclass(h, Some(closing_proc), CLOSING_ID) };
+    }
+    unsafe { DefSubclassProc(h, msg, wp, lp) }
+}
+
 /// Shows the window and pumps messages. `keys`: (Ctrl held, virtual key, command id) sent to the window as WM_COMMAND.
 pub fn run(main: HWND, keys: &[(bool, u16, usize)]) {
     set_identity(main);
     theme::attach(main);
-    crate::anim::open(main);
+    let show = remember(main);
+    if show != SW_SHOWMAXIMIZED { crate::anim::open(main); } // the motion moves the window, a maximized one stays put
     unsafe {
-        ShowWindow(main, SW_SHOW);
+        ShowWindow(main, show);
         let mut m: MSG = std::mem::zeroed();
         while winrust_common::msg::next(&mut m) {
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_MENU as i32) >= 0; // AltGr is Ctrl+Alt: it types letters
             if m.message == WM_KEYDOWN && GetAncestor(m.hwnd, GA_ROOT) == main {
-                if let Some(k) = keys.iter().find(|k| k.0 == ctrl && k.1 as usize == m.wParam) {
+                // Ctrl+Shift+letter or Tab is a shortcut of its own; a digit or a sign needs Shift in some layouts
+                let shift = ctrl && GetKeyState(VK_SHIFT as i32) < 0 && (m.wParam == VK_TAB as usize || (0x41..=0x5A).contains(&m.wParam));
+                let key = m.wParam | if shift { SHIFT as usize } else { 0 };
+                if let Some(k) = keys.iter().find(|k| k.0 == ctrl && k.1 as usize == key) {
                     send(main, WM_COMMAND, k.2, 0);
                     continue;
                 }
+            }
+            if m.message == WM_KEYDOWN && m.wParam == VK_TAB as usize && !ctrl && controls::next_control(main, m.hwnd) {
+                continue;
             }
             TranslateMessage(&m);
             DispatchMessageW(&m);
@@ -200,6 +228,29 @@ pub fn menu(h: HWND, items: &[(&str, &[Item])]) {
             AppendMenuW(bar, MF_POPUP | MF_OWNERDRAW, m as usize, theme::add_menu_label(title) as *const u16);
         }
         SetMenu(h, bar);
+    }
+}
+
+/// A right-click menu at `pt` (screen) made of commands of the window's menu bar, with the labels they have there; 0 = separator.
+/// Returns the chosen command, or 0.
+pub fn popup(h: HWND, ids: &[usize], pt: POINT) -> usize {
+    unsafe {
+        let m = CreatePopupMenu();
+        for &id in ids {
+            if id == 0 {
+                AppendMenuW(m, MF_OWNERDRAW | MF_SEPARATOR, 0, usize::MAX as *const u16); // no such label: theme draws a line
+                continue;
+            }
+            let mut it: MENUITEMINFOW = std::mem::zeroed();
+            it.cbSize = size_of::<MENUITEMINFOW>() as u32;
+            it.fMask = MIIM_DATA;
+            GetMenuItemInfoW(GetMenu(h), id as u32, 0, &mut it);
+            AppendMenuW(m, MF_OWNERDRAW, id, it.dwItemData as *const u16);
+        }
+        theme::menu_bg(m);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null());
+        DestroyMenu(m);
+        cmd as usize
     }
 }
 

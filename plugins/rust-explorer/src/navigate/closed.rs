@@ -10,6 +10,19 @@ pub(crate) struct Closed { pub(crate) at: usize, pub(crate) tab: Tab }
 
 thread_local! { static CLOSED: RefCell<Vec<Closed>> = const { RefCell::new(Vec::new()) }; }
 
+/// Shows the tab in front after the one on screen went; a folder that is gone gives its nearest parent, at worst This PC.
+pub(super) fn show_active(h: HWND) {
+    ui::reveal_active_tab();
+    let dir = ST.with_borrow(|st| st.tabs[st.active].dir.clone());
+    listing::front(h, dir.clone(), Box::new(move || if cur_dir() == dir { restore_tab_view(ST.with_borrow(|st| st.active)); }));
+}
+
+/// Opens `dir` in a new tab and shows it, then runs `then`.
+pub(crate) fn tab_open_front(h: HWND, dir: PathBuf, then: impl FnOnce() + 'static) {
+    tab_open(dir);
+    listing::go_tab(h, ST.with_borrow(|st| st.tabs.len() - 1), then);
+}
+
 pub(super) fn remember(at: usize, tab: Tab) {
     CLOSED.with_borrow_mut(|v| {
         if v.len() == KEEP { v.remove(0); }
@@ -32,6 +45,7 @@ pub(crate) fn tab_put_back(closed: Closed, show: impl FnOnce()) {
         st.active = at;
         at
     });
+    ui::reveal_active_tab();
     show();
     restore_tab_view(at);
 }

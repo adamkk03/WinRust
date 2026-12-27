@@ -1,13 +1,19 @@
 use super::*;
+use windows_sys::Win32::{Foundation::HANDLE, Storage::FileSystem::FindClose};
+
+struct Search(HANDLE);
+impl Drop for Search {
+    fn drop(&mut self) { unsafe { FindClose(self.0) }; }
+}
 
 pub(super) fn local_search_note(q: &str, cut: bool, flipped: bool) -> String {
     let mut more = if flipped {
-        tf!(" для «{}»", " for \u{201C}{}\u{201D}", ja: "「{}」として", pt: " para \u{201C}{}\u{201D}", zh: "（按「{}」）", es: " para «{}»", de: " für „{}“", fr: " pour « {} »", tr: "  “{}” için", tw: "（依「{}」）", uk: " для «{}»", flip_layout(q))
+        tf!(" для «{}»", " for \u{201C}{}\u{201D}", ar: " لـ“{}”", ja: "「{}」として", pt: " para \u{201C}{}\u{201D}", zh: "（按「{}」）", es: " para «{}»", de: " für „{}“", fr: " pour « {} »", tr: "  “{}” için", tw: "（依「{}」）", uk: " для «{}»", pl: " dla „{}”", flip_layout(q))
     } else {
         String::new()
     };
     if cut {
-        more += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围", es: ", se detuvo antes: afina la búsqueda", de: ", vorzeitig beendet: Suche eingrenzen", fr: ", arrêtée prématurément : affinez la recherche", tr: " , erken durduruldu: aramayı daralt", tw: "，已提前停止：請縮小搜尋範圍", uk: ", зупинено: уточніть запит");
+        more += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ar: "، توقف مبكرًا: ضيّق البحث", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围", es: ", se detuvo antes: afina la búsqueda", de: ", vorzeitig beendet: Suche eingrenzen", fr: ", arrêtée prématurément : affinez la recherche", tr: " , erken durduruldu: aramayı daralt", tw: "，已提前停止：請縮小搜尋範圍", uk: ", зупинено: уточніть запит", pl: ", zatrzymano wcześniej: zawęź wyszukiwanie");
     }
     more
 }
@@ -41,6 +47,12 @@ impl Wildcard {
         self.name.extend(name.chars().flat_map(char::to_lowercase));
         matches_chars(&self.name, &self.pattern)
     }
+}
+
+/// Whether a file name matches the lowercase search text, as `walk_local_search` decides it.
+pub(super) fn matcher(q: &str) -> impl FnMut(&str) -> bool {
+    let mut wildcard = has_wildcards(q).then(|| Wildcard::new(q));
+    move |name| match &mut wildcard { Some(w) => w.matches(name), None => name.to_lowercase().contains(q) }
 }
 
 #[cfg(test)]
@@ -118,11 +130,7 @@ pub(super) fn walk_local_search(
     cancelled: impl Fn() -> bool,
     mut on_batch: impl FnMut(Vec<Row>),
 ) -> (Vec<Row>, bool, bool) {
-    use windows_sys::Win32::{Foundation::{HANDLE, INVALID_HANDLE_VALUE}, Storage::FileSystem::*};
-    struct Search(HANDLE);
-    impl Drop for Search {
-        fn drop(&mut self) { unsafe { FindClose(self.0) }; }
-    }
+    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::*};
     const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
     let q_low = q.to_lowercase();
     let mut wildcard = has_wildcards(&q_low).then(|| Wildcard::new(&q_low));
@@ -133,7 +141,7 @@ pub(super) fn walk_local_search(
     let mut other = Vec::new();
     let mut hits = 0usize;
     let mut cut = false;
-    let mut queue = std::collections::VecDeque::from([dir.to_path_buf()]);
+    let mut queue = std::collections::VecDeque::from(if no_folder(dir) { crate::recycle::drives().into_iter().map(PathBuf::from).collect() } else { vec![dir.to_path_buf()] }); // This PC is no folder on a disk
     let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
     let mut entry = EntryName::default();
     'walk: while let Some(d) = queue.pop_front() {
@@ -175,9 +183,9 @@ pub(super) fn walk_local_search(
                 };
                 // the full path is built for hits only: most entries of a walk match nothing
                 let make_row = || {
-                    let size = if is_dir { 0 } else { (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow) };
+                    let size = if is_dir { SIZE_UNKNOWN } else { (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow) };
                     let time = (u64::from(data.ftLastWriteTime.dwHighDateTime) << 32) | u64::from(data.ftLastWriteTime.dwLowDateTime);
-                    Row { name: crate::exact::show_name(d.join(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(raw_name)).as_os_str()), dir: is_dir, size, time, icon: -1, thumb: -2, hdr: false, grp: -1 }
+                    Row { display_date: None, name: crate::exact::show_name(d.join(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(raw_name)).as_os_str()), dir: is_dir, size, time, icon: -1, thumb: -2, hdr: false, grp: -1 }
                 };
                 if matched {
                     batch.push(make_row());
@@ -237,11 +245,15 @@ pub(super) enum Listed { Ok(u64, Vec<Vec<u16>>), Unreadable, Cancelled }
 /// every 32 directories. `FIND_FIRST_EX_LARGE_FETCH` asks for a big read buffer: far fewer system calls on folders
 /// with many entries. None of the subfolders is a reparse point: those are skipped.
 pub(super) fn scan_dir(dir: &[u16], budget: &mut usize, stale: &impl Fn() -> bool) -> Listed {
-    use windows_sys::Win32::{Foundation::{HANDLE, INVALID_HANDLE_VALUE}, Storage::FileSystem::*};
-    struct Search(HANDLE);
-    impl Drop for Search {
-        fn drop(&mut self) { unsafe { FindClose(self.0) }; }
-    }
+    scan_entries(dir, budget, stale, |data| Some((u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow)))
+}
+
+/// Allow the optional indexer to read a file ID and link count along with its length.
+pub(super) fn scan_entries(
+    dir: &[u16], budget: &mut usize, mut stale: impl FnMut() -> bool,
+    mut file_size: impl FnMut(&windows_sys::Win32::Storage::FileSystem::WIN32_FIND_DATAW) -> Option<u64>,
+) -> Listed {
+    use windows_sys::Win32::{Foundation::{ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE}, Storage::FileSystem::*};
     const SEP: u16 = b'\\' as u16;
     const DOT: u16 = b'.' as u16;
     if *budget == 0 {
@@ -263,7 +275,8 @@ pub(super) fn scan_dir(dir: &[u16], budget: &mut usize, stale: &impl Fn() -> boo
         let a = data.dwFileAttributes;
         if a & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
             if a & FILE_ATTRIBUTE_DIRECTORY == 0 {
-                bytes = bytes.saturating_add((u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow));
+                let Some(n) = file_size(&data) else { return Listed::Unreadable };
+                bytes = bytes.saturating_add(n);
             } else if let Some(name) = data.cFileName.split(|&c| c == 0).next() {
                 if name != [DOT] && name != [DOT, DOT] {
                     let mut child = Vec::with_capacity(dir.len() + 1 + name.len());
@@ -274,7 +287,10 @@ pub(super) fn scan_dir(dir: &[u16], budget: &mut usize, stale: &impl Fn() -> boo
                 }
             }
         }
-        if unsafe { FindNextFileW(search.0, &mut data) } == 0 { break; }
+        if unsafe { FindNextFileW(search.0, &mut data) } == 0 {
+            if unsafe { GetLastError() } != ERROR_NO_MORE_FILES { return Listed::Unreadable; }
+            break;
+        }
     }
     Listed::Ok(bytes, subs)
 }

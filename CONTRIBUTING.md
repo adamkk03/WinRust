@@ -30,7 +30,7 @@ Issues and discussion in English or Russian are welcome.
 
 ## Development setup
 
-WinRust is developed for Windows x64, also builds natively on Windows ARM64 (with the ARM64 MSVC tools; releases and automatic updates are x64 only), and requires stable Rust 1.85 or later with the MSVC toolchain. The root `Cargo.toml` defines the main workspace. `plugins/rust-search` is a separate Cargo project because it uses a different panic strategy.
+WinRust is developed for Windows x64, also builds natively on Windows ARM64 (with the ARM64 MSVC tools; releases and automatic updates are x64 only), and requires stable Rust 1.95 or later with the MSVC toolchain. The root `Cargo.toml` defines the main workspace. `plugins/rust-search` is a separate Cargo project because it uses a different panic strategy.
 
 From the repository root, build the plugins and installer with:
 
@@ -76,6 +76,21 @@ Save any existing Windows values before changing them so they can be restored wh
 ## Translations
 
 User-facing translations use the `t!` and `tf!` macros in `common/`. A new language needs to be added to the language definitions and supplied for every text; languages without a translation fall back to English.
+
+## Using Claude Code
+
+Commits must not name Claude as author or co-author, and pull request descriptions must not have a "Generated with Claude Code" line; a check fails pull requests that do. This repository's `.claude/settings.json` already turns that credit off, but only on branches that include the file. We recommend turning it off for all your projects by adding this to `~/.claude/settings.json` (on Windows, `%USERPROFILE%\.claude\settings.json`):
+
+```json
+{
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  }
+}
+```
+
+If the file already has other settings, add only the `attribution` part. This affects new commits and pull requests; remove the credit from existing commits yourself, then force-push, and delete the line from the description. Editing the description runs the check again.
 
 ## Pull requests
 
