@@ -28,8 +28,17 @@ pub fn draw(
                 if ui.button("Build All Plugins").clicked() {
                     actions.push(Action::BuildPlugins);
                 }
-                if ui.button("Update All Modules").on_hover_text("Fetch & update every enabled module from upstream/main, then sync").clicked() {
+                if theme::accent_button(ui, "Update All Modules", AMBER)
+                    .on_hover_text("Fetch & update every enabled module from upstream/main, then sync")
+                    .clicked()
+                {
                     actions.push(Action::UpdateAll);
+                }
+                if theme::accent_button(ui, "Push All Modules", CYAN)
+                    .on_hover_text("Push all enabled modules with unpushed commits (or new local branches) to origin")
+                    .clicked()
+                {
+                    actions.push(Action::PushAll);
                 }
                 if ui.button("Build Launcher").clicked() {
                     actions.push(Action::BuildLauncher);

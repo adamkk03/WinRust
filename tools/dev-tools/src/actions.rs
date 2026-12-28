@@ -21,6 +21,7 @@ pub enum Action {
     RemoveWorktree(String),
     UpdateModule { name: String, rebase: bool },
     UpdateAll,
+    PushAll,
     AddModule { name: String, branch: String, plugins: Vec<String>, description: String, create_branch: bool },
     PromptDeleteModule(String),
     DeleteModule { name: String, force: bool, keep_branch: bool },
@@ -169,6 +170,19 @@ pub fn dispatch(action: Action, root: &Path, st: Option<&AppState>, runner: &Job
         }
         Action::AdrCheck => run(cmd_spec("ADR-0001 line check", "python", vec!["-X".into(), "utf8".into(), r"scripts\check-adr-lines.py".into()], root.to_path_buf(), "python -X utf8 scripts/check-adr-lines.py")),
         Action::UpdateAll => run(ps_spec(root, "Update all enabled modules", r"project\sync\sync.ps1", &["update-all", "-Fetch"])),
+        Action::PushAll => {
+            let Some(s) = st else {
+                toast(tx, ctx, true, "Workspace state not loaded yet.".into());
+                return;
+            };
+            let branches = push_all_candidates(s);
+            if branches.is_empty() {
+                toast(tx, ctx, false, "No enabled modules to push.".into());
+                return;
+            }
+            let display = format!("git push -u origin ({})", branches.join(", "));
+            run(ps_cmd("Push all enabled modules", build_push_all_script(&branches), root.to_path_buf(), display));
+        }
         Action::BuildFast => run(ps_spec(root, "Fast build enabled plugins", r"project\sync\sync.ps1", &["build", "-Fast"])),
         Action::BuildPlugins => run(ps_spec(root, "Build all plugins (payload)", r"scripts\build-plugins.ps1", &[])),
         Action::BuildAll => run(ps_spec(root, "Full release build", r"scripts\build-all.ps1", &[])),
@@ -218,6 +232,54 @@ fn find_branch(st: Option<&AppState>, name: &str) -> Option<String> {
     st?.modules.iter().find(|m| m.name == name).map(|m| m.branch.clone())
 }
 
+fn push_all_candidates(st: &AppState) -> Vec<String> {
+    st.modules
+        .iter()
+        .filter(|m| {
+            m.enabled
+                && m.exists
+                && !m.remote_gone
+                && m.branch != st.synced_branch
+                && m.branch != st.main_branch
+        })
+        .map(|m| m.branch.clone())
+        .collect()
+}
+
+fn build_push_all_script(branches: &[String]) -> String {
+    let list = branches
+        .iter()
+        .map(|b| format!("'{}'", b.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "$branches = @({list}); \
+$pushed = 0; $skipped = 0; $failed = @(); \
+foreach ($b in $branches) {{ \
+  & git rev-parse --verify \"refs/heads/$b\" 2>$null | Out-Null; \
+  if ($LASTEXITCODE -ne 0) {{ Write-Output \"[push-all] Skipping $($b): local branch missing\"; $skipped++; continue }}; \
+  $hasOrigin = $true; \
+  & git rev-parse --verify \"refs/remotes/origin/$b\" 2>$null | Out-Null; \
+  if ($LASTEXITCODE -ne 0) {{ $hasOrigin = $false }}; \
+  if (-not $hasOrigin) {{ \
+    $tracked = (& git config --get \"branch.$b.remote\" 2>$null); \
+    if (\"$tracked\".Trim() -eq 'origin') {{ Write-Output \"[push-all] Skipping $($b): remote branch deleted\"; $skipped++; continue }}; \
+    $needsPush = $true; \
+  }} else {{ \
+    $ahead = (& git rev-list --count \"origin/$b..$b\" 2>$null); \
+    $aheadStr = \"$ahead\".Trim(); \
+    $needsPush = ($LASTEXITCODE -eq 0 -and $aheadStr -match '^\\d+$' -and [int]$aheadStr -gt 0); \
+  }}; \
+  if (-not $needsPush) {{ Write-Output \"[push-all] $($b): already up to date with origin\"; $skipped++; continue }}; \
+  Write-Output \"[push-all] Pushing $b -> origin...\"; \
+  & git push -u origin $b; \
+  if ($LASTEXITCODE -eq 0) {{ $pushed++ }} else {{ Write-Error \"[push-all] Failed to push $b (exit $LASTEXITCODE)\"; $failed += $b }}; \
+}}; \
+Write-Output \"[push-all] Done: $pushed pushed, $skipped skipped/up-to-date, $($failed.Count) failed.\"; \
+if ($failed.Count -gt 0) {{ Write-Error \"[push-all] Failed branches: $($failed -join ', ')\"; exit 1 }}"
+    )
+}
+
 fn fetch_module_detail(root: &Path, st: Option<&AppState>, name: &str, tx: &Sender<AppEvent>, ctx: &egui::Context) {
     let Some(s) = st else { return };
     let Some(m) = s.modules.iter().find(|m| m.name == name) else { return };
@@ -227,4 +289,87 @@ fn fetch_module_detail(root: &Path, st: Option<&AppState>, name: &str, tx: &Send
         let _ = tx.send(AppEvent::ModuleDetail(detail));
         ctx.request_repaint();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ModuleState;
+
+    fn sample_module(name: &str, enabled: bool, exists: bool, remote_gone: bool) -> ModuleState {
+        ModuleState {
+            name: name.into(),
+            branch: name.into(),
+            enabled,
+            plugins: vec![],
+            description: String::new(),
+            exists,
+            tip: "12345678".into(),
+            behind_base: 0,
+            ahead_base: 1,
+            has_origin: !remote_gone,
+            remote_gone,
+            behind_origin: 0,
+            ahead_origin: 1,
+            in_synced: true,
+            worktree: None,
+            dirty_count: 0,
+            conflicts_base: vec![],
+            conflicts_synced: vec![],
+        }
+    }
+
+    fn sample_state(modules: Vec<ModuleState>) -> AppState {
+        AppState {
+            main_root: r"C:\repo".into(),
+            current_branch: "synced-main".into(),
+            main_clean: true,
+            main_in_git_op: false,
+            main_dirty_count: 0,
+            base_ref: "upstream/main".into(),
+            base_sha: "aaaaaaaa".into(),
+            main_branch: "main".into(),
+            main_sha: "aaaaaaaa".into(),
+            synced_branch: "synced-main".into(),
+            synced_sha: "bbbbbbbb".into(),
+            synced_up_to_date: true,
+            synced_updated_at: None,
+            auto_sync: true,
+            hooks_installed: 4,
+            hooks_total: 4,
+            worktrees_root: r"C:\wt".into(),
+            launcher_built: true,
+            payload_count: 1,
+            rerere_enabled: true,
+            modules,
+            warnings: vec![],
+            plugins: vec![],
+            graph_lines: vec![],
+            branches: vec![],
+            active_job: None,
+            recent_jobs: vec![],
+        }
+    }
+
+    #[test]
+    fn push_all_candidates_excludes_disabled_missing_remote_gone_and_protected() {
+        let st = sample_state(vec![
+            sample_module("dev-tools", true, true, false),
+            sample_module("disabled-mod", false, true, false),
+            sample_module("missing-mod", true, false, false),
+            sample_module("merged-pr", true, true, true),
+            sample_module("synced-main", true, true, false),
+            sample_module("main", true, true, false),
+            sample_module("project", true, true, false),
+        ]);
+        assert_eq!(push_all_candidates(&st), vec!["dev-tools", "project"]);
+    }
+
+    #[test]
+    fn build_push_all_script_escapes_branch_names() {
+        let script = build_push_all_script(&["feat/a".into(), "o'b".into()]);
+        assert!(script.contains("$branches = @('feat/a', 'o''b');"));
+        assert!(script.contains("& git push -u origin $b;"));
+        assert!(script.contains("exit 1"));
+    }
 }

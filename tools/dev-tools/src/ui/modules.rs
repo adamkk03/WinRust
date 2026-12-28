@@ -27,15 +27,44 @@ pub fn draw(
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_enabled_ui(!busy, |ui| {
-                if theme::compact_btn(ui, "Sync + Check + Build").on_hover_text("Fetch, rebuild synced-main, run check.ps1, refresh payload\\").clicked() {
-                    actions.push(Action::SyncNow { fetch: true, check: true, build: true });
-                }
-                if theme::compact_btn(ui, "Create All Worktrees").clicked() {
-                    actions.push(Action::CreateAllWorktrees);
-                }
-            });
-            ui.add(egui::TextEdit::singleline(filter).hint_text("Filter modules...").desired_width(150.0));
+            ui.add(egui::TextEdit::singleline(filter).hint_text("Filter modules...").desired_width(160.0));
+        });
+    });
+
+    ui.add_space(4.0);
+    // Bulk module actions bar
+    ui.horizontal_wrapped(|ui| {
+        let behind_n = st.modules.iter().filter(|m| m.enabled && m.exists && m.behind_base > 0).count();
+        let push_n = st
+            .modules
+            .iter()
+            .filter(|m| m.enabled && m.exists && !m.remote_gone && (m.ahead_origin > 0 || !m.has_origin))
+            .count();
+        let update_lbl = if behind_n > 0 { format!("Update All ({behind_n})") } else { "Update All".into() };
+        let push_lbl = if push_n > 0 { format!("Push All ({push_n})") } else { "Push All".into() };
+
+        ui.add_enabled_ui(!busy, |ui| {
+            if theme::accent_button(ui, &update_lbl, AMBER)
+                .on_hover_text("Fetch upstream/origin, merge upstream/main into all enabled modules, and rebuild synced-main")
+                .clicked()
+            {
+                actions.push(Action::UpdateAll);
+            }
+            if theme::accent_button(ui, &push_lbl, CYAN)
+                .on_hover_text("Push all enabled modules with unpushed commits (or new local branches) to origin")
+                .clicked()
+            {
+                actions.push(Action::PushAll);
+            }
+            if theme::compact_btn(ui, "Create All Worktrees").clicked() {
+                actions.push(Action::CreateAllWorktrees);
+            }
+            if theme::compact_btn(ui, "Sync + Check + Build")
+                .on_hover_text("Fetch, rebuild synced-main, run check.ps1, refresh payload\\")
+                .clicked()
+            {
+                actions.push(Action::SyncNow { fetch: true, check: true, build: true });
+            }
         });
     });
 
