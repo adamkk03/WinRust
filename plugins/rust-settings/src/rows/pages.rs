@@ -49,15 +49,15 @@ pub(crate) fn cpu_text(name: &str, cores: u32, logical: u32) -> String {
     let name = if name.trim().is_empty() { "?" } else { name };
     match (cores, logical) {
         (0, 0) => name.to_string(),
-        (c, 0) => tf!("{} (ядер: {})", "{} (cores: {})", ar: "{} (النوى: {})", ja: "{} (コア: {})", pt: "{} (núcleos: {})", zh: "{}（核心：{}）", es: "{} (núcleos: {})", de: "{} (Kerne: {})", fr: "{} (cœurs : {})", tr: "{} (çekirdek: {})", tw: "{}（核心：{}）", uk: "{} (ядер: {})", pl: "{} (rdzenie: {})", name, c),
-        (0, l) => tf!("{} (логических процессоров: {})", "{} (logical processors: {})", ar: "{} (المعالجات المنطقية: {})", ja: "{} (論理プロセッサ: {})", pt: "{} (processadores lógicos: {})", zh: "{}（逻辑处理器：{}）", es: "{} (procesadores lógicos: {})", de: "{} (logische Prozessoren: {})", fr: "{} (processeurs logiques : {})", tr: "{} (mantıksal işlemci: {})", tw: "{}（邏輯處理器：{}）", uk: "{} (логічних процесорів: {})", pl: "{} (procesory logiczne: {})", name, l),
-        (c, l) => tf!("{} (ядер: {}, логических процессоров: {})", "{} (cores: {}, logical processors: {})", ar: "{} (النوى: {}، المعالجات المنطقية: {})", ja: "{} (コア: {}、論理プロセッサ: {})", pt: "{} (núcleos: {}, processadores lógicos: {})", zh: "{}（核心：{}，逻辑处理器：{}）", es: "{} (núcleos: {}, procesadores lógicos: {})", de: "{} (Kerne: {}, logische Prozessoren: {})", fr: "{} (cœurs : {}, processeurs logiques : {})", tr: "{} (çekirdek: {}, mantıksal işlemci: {})", tw: "{}（核心：{}，邏輯處理器：{}）", uk: "{} (ядер: {}, логічних процесорів: {})", pl: "{} (rdzenie: {}, procesory logiczne: {})", name, c, l),
+        (c, 0) => trf!("rust_settings.cores", name, c),
+        (0, l) => trf!("rust_settings.logical_processors", name, l),
+        (c, l) => trf!("rust_settings.cores_logical_processors", name, c, l),
     }
 }
 
 /// "Диск C:", the name of a drive's row (System and About).
 pub(super) fn drive_name(l: char) -> String {
-    tf!("Диск {}:", "Drive {}:", ar: "محرك الأقراص {}:", ja: "ドライブ {}:", pt: "Unidade {}:", zh: "驱动器 {}:", es: "Unidad {}:", de: "Laufwerk {}:", fr: "Lecteur {}\u{00a0}:", tr: "Sürücü {}:", tw: "磁碟機 {}:", uk: "Диск {}:", pl: "Dysk {}:", l)
+    trf!("rust_settings.drive", l)
 }
 
 /// "300.0 GB из 500.0 GB занято" for one fixed drive.
@@ -66,7 +66,7 @@ pub(crate) fn drive_used(free: u64, total: u64) -> String {
 }
 
 pub(crate) fn drive_used_text(used: &str, total: &str) -> String {
-    tf!("{} из {} занято", "{} of {} used", ar: "{} من {} مستخدم", ja: "{1} 中 {0} を使用", pt: "{} de {} usado", zh: "已用 {} / 共 {}", es: "{} de {} en uso", de: "{} von {} belegt", fr: "{} sur {} utilisés", tr: "{} dolu / {} toplam", tw: "已用 {} / 共 {}", uk: "{} із {} зайнято", pl: "zajęte {} z {}", used, total)
+    trf!("rust_settings.of_used", used, total)
 }
 
 /// The Storage section of About: one row per fixed drive with how much of it is used.
@@ -75,9 +75,73 @@ pub(crate) fn about_storage_rows() -> Vec<Row> {
     if drives.is_empty() {
         return vec![];
     }
-    let mut rows = vec![Row::Header(t!("Хранилище", "Storage", ar: "التخزين", ja: "ストレージ", pt: "Armazenamento", zh: "存储", es: "Almacenamiento", de: "Speicher", fr: "Stockage", tr: "Depolama", tw: "儲存空間", uk: "Сховище", pl: "Pamięć masowa").into())];
+    let mut rows = vec![Row::Header(tr!("rust_settings.storage").into())];
     rows.extend(drives.into_iter().map(|(l, free, total)| Row::Info(drive_name(l), drive_used(free, total))));
     rows
+}
+
+/// Copy the displayed processor and memory, intentionally excluding the computer name.
+fn device_rows(computer_name: String, cpu: String, ram: String) -> Vec<Row> {
+    let mut rows = vec![
+        Row::Header(tr!("rust_settings.device").into()),
+        Row::Info(tr!("rust_settings.computer_name").into(), computer_name),
+        Row::Info(tr!("rust_settings.processor").into(), cpu),
+        Row::Info(tr!("rust_settings.memory").into(), ram),
+    ];
+    let text = rows[2..].iter().filter_map(|r| match r {
+        Row::Info(label, value) => Some(format!("{label}: {value}")),
+        _ => None,
+    }).collect::<Vec<_>>().join("\r\n");
+    rows.push(Row::Item(tr!("rust_settings.copy_processor_and_memory").into(), String::new(), Cmd::CopyHardwareInfo(text)));
+    rows
+}
+
+#[cfg(test)]
+mod device_rows_tests {
+    use super::*;
+
+    #[test]
+    fn copy_contains_exactly_processor_and_memory_without_device_name() {
+        let rows = device_rows("PRIVATE-HOST".into(), "Example CPU".into(), "16 GB".into());
+        let [Row::Header(_), Row::Info(_, name), Row::Info(cpu_label, cpu), Row::Info(ram_label, ram), Row::Item(_, _, Cmd::CopyHardwareInfo(text))] = rows.as_slice() else {
+            panic!("expected device rows and one hardware copy action");
+        };
+        assert_eq!(name, "PRIVATE-HOST");
+        assert_eq!(text, &format!("{cpu_label}: {cpu}\r\n{ram_label}: {ram}"));
+        assert_eq!(text.lines().count(), 2);
+        assert!(!text.contains(name));
+    }
+}
+
+/// Windows details are safe to share on their own; leave device name and hardware outside the copy.
+fn windows_rows(edition: String, version: String, build: String) -> Vec<Row> {
+    let mut rows = vec![
+        Row::Info(tr!("rust_settings.edition").into(), edition),
+        Row::Info(tr!("rust_settings.version_2").into(), version),
+        Row::Info(tr!("rust_settings.build").into(), build),
+    ];
+    let text = rows.iter().filter_map(|r| match r {
+        Row::Info(label, value) => Some(format!("{label}: {value}")),
+        _ => None,
+    }).collect::<Vec<_>>().join("\r\n");
+    rows.push(Row::Item(tr!("rust_settings.copy_windows_details").into(), String::new(), Cmd::CopyWindowsInfo(text)));
+    rows
+}
+
+#[cfg(test)]
+mod windows_rows_tests {
+    use super::*;
+
+    #[test]
+    fn copy_contains_exactly_the_three_displayed_windows_fields() {
+        let rows = windows_rows("Windows 11 Pro".into(), "24H2".into(), "26100".into());
+        let [Row::Info(edition_label, edition), Row::Info(version_label, version), Row::Info(build_label, build), Row::Item(_, _, Cmd::CopyWindowsInfo(text))] = rows.as_slice() else {
+            panic!("expected three details and one copy action");
+        };
+        assert_eq!((edition.as_str(), version.as_str(), build.as_str()), ("Windows 11 Pro", "24H2", "26100"));
+        assert_eq!(text, &format!("{edition_label}: {edition}\r\n{version_label}: {version}\r\n{build_label}: {build}"));
+        assert_eq!(text.lines().count(), 3);
+    }
 }
 
 pub(crate) fn pages() -> Vec<Page> {
@@ -95,51 +159,28 @@ pub(crate) fn pages_for(build: impl Fn(usize) -> bool) -> Vec<Page> {
     let cpu = cpu_text(&cpu_name(), cpu_cores(), logical_processors());
     let head = |s: &str| Row::Header(s.into());
     vec![
-        Page { title: t!("Экран", "Display", ja: "ディスプレイ", pt: "Tela", zh: "显示器", es: "Pantalla", de: "Bildschirm", fr: "Écran", tr: "Ekran", tw: "顯示器", ko: "디스플레이", uk: "Екран", ar: "العرض", pl: "Ekran").into(), rows: rows(0, &display_rows) },
-        Page { title: t!("Звук", "Sound", ja: "サウンド", pt: "Som", zh: "声音", es: "Sonido", fr: "Son", tr: "Ses", tw: "音效", ko: "소리", uk: "Звук", ar: "الصوت", de: "Sound", pl: "Dźwięk").into(), rows: rows(1, &sound_rows) },
-        Page { title: t!("Питание и диски", "Power & storage", ja: "電源とストレージ", pt: "Energia e armazenamento", zh: "电源和存储", es: "Energía y almacenamiento", de: "Energie und Speicher", fr: "Alimentation et stockage", tr: "Güç ve depolama", tw: "電源與儲存空間", ko: "전원 및 저장소", uk: "Живлення та диски", ar: "الطاقة والتخزين", pl: "Zasilanie i dyski").into(), rows: rows(2, &power_rows) },
-        Page { title: t!("Сеть", "Network", ja: "ネットワーク", pt: "Rede", zh: "网络", es: "Red", de: "Netzwerk", fr: "Réseau", tr: "Ağ", tw: "網路", ko: "네트워크", uk: "Мережа", ar: "الشبكة", pl: "Sieć").into(), rows: rows(NET_PAGE, &network_rows) },
+        Page { title: tr!("rust_settings.display_3").into(), rows: rows(0, &display_rows) },
+        Page { title: tr!("rust_settings.sound").into(), rows: rows(1, &sound_rows) },
+        Page { title: tr!("rust_settings.power_storage").into(), rows: rows(2, &power_rows) },
+        Page { title: tr!("rust_settings.network_2").into(), rows: rows(NET_PAGE, &network_rows) },
         Page { title: "Bluetooth".into(), rows: rows(BT_PAGE, &bt_rows) },
-        Page { title: t!("Приложения", "Apps", ja: "アプリ", pt: "Apps", zh: "应用", es: "Aplicaciones", fr: "Applications", tr: "Uygulamalar", tw: "應用程式", ko: "앱", uk: "Програми", ar: "التطبيقات", de: "Apps", pl: "Aplikacje").into(), rows: vec![] }, // read when the page opens
-        Page { title: t!("Приложения по умолчанию", "Default apps", ja: "既定のアプリ", pt: "Aplicativos padrão", zh: "默认应用", es: "Aplicaciones predeterminadas", de: "Standard-Apps", fr: "Applications par défaut", tr: "Varsayılan uygulamalar", tw: "預設應用程式", ko: "기본 앱", uk: "Програми за замовчуванням", ar: "التطبيقات الافتراضية", pl: "Aplikacje domyślne").into(), rows: vec![] }, // read live
-        Page { title: t!("Центр обновления", "Windows Update", ja: "Windows Update", pt: "Windows Update", zh: "Windows 更新", es: "Windows Update", ko: "Windows 업데이트", tw: "Windows Update", uk: "Центр оновлення", ar: "Windows Update", fr: "Windows Update", de: "Windows Update", tr: "Windows Update", pl: "Windows Update").into(), rows: rows(WU_PAGE, &wu_rows) },
+        Page { title: tr!("rust_settings.apps").into(), rows: vec![] }, // read when the page opens
+        Page { title: tr!("rust_settings.default_apps").into(), rows: vec![] }, // read live
+        Page { title: tr!("rust_settings.windows_update").into(), rows: rows(WU_PAGE, &wu_rows) },
         Page {
-            title: t!("Персонализация", "Personalization", ja: "個人用設定", pt: "Personalização", zh: "个性化", es: "Personalización", de: "Personalisierung", fr: "Personnalisation", tr: "Kişiselleştirme", tw: "個人化", ko: "개인 설정", uk: "Персоналізація", ar: "التخصيص", pl: "Personalizacja").into(),
-            rows: rows(PERSONAL_PAGE, &|| {
-                let mut rows = look::appearance_rows();
-                rows.extend(look::colors::rows());
-                rows.extend(look::personal_rows());
-                rows.push(head(t!("Окна", "Windows", ja: "ウィンドウ", pt: "Janelas", zh: "窗口", es: "Ventanas", de: "Fenster", fr: "Fenêtres", tr: "Pencereler", tw: "視窗", ko: "창", uk: "Вікна", pl: "Windows")));
-                rows.push(topbar_opts::tiler::row());
-                rows.extend(startmenu_rows::rows());
-                rows.extend([
-                head(t!("Оформление", "Appearance", ar: "المظهر", ja: "外観", pt: "Aparência", zh: "外观", es: "Apariencia", de: "Darstellung", fr: "Apparence", tr: "Görünüm", tw: "外觀", ko: "모양", uk: "Оформлення", pl: "Wygląd")),
-                Row::Switch(t!("Кнопка «Мини» (Ctrl+M)", "Show Mini button (Ctrl+M)", ar: "إظهار زر العرض المصغّر (Ctrl+M)", ja: "ミニボタンを表示 (Ctrl+M)", pt: "Mostrar botão Mini (Ctrl+M)", zh: "显示迷你按钮 (Ctrl+M)", es: "Mostrar botón Mini (Ctrl+M)", de: "Mini-Schaltfläche anzeigen (Strg+M)", fr: "Afficher le bouton Mini (Ctrl+M)", tr: "Mini düğmesini göster (Ctrl+M)", tw: "顯示迷你按鈕 (Ctrl+M)", ko: "미니 버튼 표시 (Ctrl+M)", uk: "Кнопка «Міні» (Ctrl+M)").into(), || Some(crate::mini::button_visible()), Op::MiniButton),
-                toggle_row(t!("Тёмная тема для приложений", "Dark theme for apps", ar: "السمة الداكنة للتطبيقات", ja: "アプリのダーク テーマ", pt: "Tema escuro para apps", zh: "应用深色主题", es: "Tema oscuro para las aplicaciones", de: "Dunkles Design für Apps", fr: "Thème sombre pour les applications", tr: "Uygulamalar için koyu tema", tw: "應用程式深色主題", ko: "앱에 어두운 테마 사용", uk: "Темна тема для програм", pl: "Ciemny motyw aplikacji"), PERSONALIZE, "AppsUseLightTheme", 0, 1),
-                toggle_row(t!("Тёмная тема для системы", "Dark theme for the system", ar: "السمة الداكنة للنظام", ja: "システムのダーク テーマ", pt: "Tema escuro para o sistema", zh: "系统深色主题", es: "Tema oscuro para el sistema", de: "Dunkles Design für das System", fr: "Thème sombre pour le système", tr: "Sistem için koyu tema", tw: "系統深色主題", ko: "시스템에 어두운 테마 사용", uk: "Темна тема для системи", pl: "Ciemny motyw systemu"), PERSONALIZE, "SystemUsesLightTheme", 0, 1),
-                toggle_row(t!("Эффекты прозрачности", "Transparency effects", ar: "تأثيرات الشفافية", ja: "透明効果", pt: "Efeitos de transparência", zh: "透明效果", es: "Efectos de transparencia", de: "Transparenzeffekte", fr: "Effets de transparence", tr: "Saydamlık efektleri", tw: "透明效果", ko: "투명 효과", uk: "Ефекти прозорості", pl: "Efekty przezroczystości"), PERSONALIZE, "EnableTransparency", 1, 1),
-                toggle_row(t!("Акцентный цвет на заголовках окон", "Accent color on title bars", ar: "لون التمييز على أشرطة العناوين", ja: "タイトル バーにアクセント カラーを表示", pt: "Cor de destaque nas barras de título", zh: "标题栏上的强调色", es: "Color de énfasis en las barras de título", de: "Akzentfarbe auf Titelleisten", fr: "Couleur d’accentuation des barres de titre", tr: "Başlık çubuklarında vurgu rengi", tw: "標題列上的輔色", uk: "Колір акценту на заголовках вікон", pl: "Kolor akcentu na paskach tytułu"), r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 1, 0),
-                ]);
-                crate::deskicon_rows::append(&mut rows); // desktop icons controlled by Windows' desktop icon settings
-                rows.extend([
-                Row::Item(t!("Шрифт интерфейса…", "UI font…", ar: "خط واجهة المستخدم…", ja: "UI フォント…", pt: "Fonte da interface…", zh: "界面字体…", es: "Fuente de la interfaz…", de: "UI-Schriftart …", fr: "Police de l’interface…", tr: "Arayüz yazı tipi…", tw: "介面字型…", ko: "UI 글꼴…", uk: "Шрифт інтерфейсу…", pl: "Czcionka interfejsu…").into(), winrust_common::style::ui_face().to_string(), Cmd::UiFont),
-                Row::Item(t!("Сбросить шрифт интерфейса", "Reset UI font", ar: "إعادة تعيين خط واجهة المستخدم", ja: "UI フォントをリセット", pt: "Redefinir fonte da interface", zh: "重置界面字体", es: "Restablecer fuente de la interfaz", de: "UI-Schriftart zurücksetzen", fr: "Réinitialiser la police de l’interface", tr: "Arayüz yazı tipini sıfırla", tw: "重設介面字型", ko: "UI 글꼴 재설정", uk: "Скинути шрифт інтерфейсу", pl: "Przywróć czcionkę interfejsu").into(), t!("По умолчанию", "Default", ar: "افتراضي", zh: "默认", es: "Predeterminado", tw: "預設", uk: "За замовчуванням", fr: "Par défaut", de: "Standard", tr: "Varsayılan", pl: "Domyślne").into(), Cmd::ResetUiFont),
-                    head(t!("Язык", "Language", ar: "اللغة", ja: "言語", pt: "Idioma", zh: "语言", es: "Idioma", de: "Sprache", fr: "Langue", tr: "Dil", tw: "語言", ko: "언어", uk: "Мова", pl: "Język")),
-                Row::Cycle(t!("Язык интерфейса", "Interface language", ar: "لغة الواجهة", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言", es: "Idioma de la interfaz", de: "Sprache der Oberfläche", fr: "Langue de l’interface", tr: "Arayüz dili", tw: "介面語言", ko: "인터페이스 언어", uk: "Мова інтерфейсу", pl: "Język interfejsu").into(), lang_text, Op::UiLang),
-                ]);
-                rows
-            }),
+            title: tr!("rust_settings.personalization").into(),
+            rows: rows(PERSONAL_PAGE, &personalization_rows),
         },
         Page {
-            title: t!("Обои", "Wallpapers", ar: "الخلفيات", ja: "壁紙", pt: "Papéis de parede", zh: "壁纸", es: "Fondos", de: "Hintergründe", fr: "Fonds d’écran", tr: "Duvar kâğıtları", tw: "桌布", ko: "배경 화면", uk: "Шпалери", pl: "Tapety").into(),
+            title: tr!("rust_settings.wallpapers").into(),
             rows: rows(WALL_PAGE, &|| {
-                let mut rows = vec![head(t!("Фон рабочего стола", "Desktop background", ar: "خلفية سطح المكتب", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景", es: "Fondo de escritorio", de: "Desktophintergrund", fr: "Arrière-plan du bureau", tr: "Masaüstü arka planı", tw: "桌面背景", ko: "바탕 화면 배경", uk: "Тло робочого стола", pl: "Tło pulpitu"))];
+                let mut rows = vec![head(tr!("rust_settings.desktop_background"))];
             rows.extend((0..4).map(Row::Preview));
             rows.extend(backdrop::row());
             rows.extend([
-                Row::Item(t!("Выбрать картинку…", "Choose a picture…", ar: "اختيار صورة…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…", es: "Elegir una imagen…", de: "Bild auswählen …", fr: "Choisir une image…", tr: "Bir resim seç…", tw: "選擇圖片…", ko: "사진 선택…", uk: "Вибрати зображення…", pl: "Wybierz obraz…").into(), String::new(), Cmd::Wallpaper),
+                Row::Item(tr!("rust_settings.choose_a_picture").into(), String::new(), Cmd::Wallpaper),
                 backdrop::fit_row(),
-                Row::Cycle(t!("Сплошной цвет…", "Solid color…", ar: "لون ثابت…", ja: "単色…", pt: "Cor sólida…", zh: "纯色…", es: "Color sólido…", de: "Volltonfarbe …", fr: "Couleur unie…", tr: "Düz renk…", tw: "純色…", ko: "단색…", uk: "Суцільний колір…", pl: "Jednolity kolor…").into(), wall::color_text, Op::DeskColor),
+                Row::Cycle(tr!("rust_settings.solid_color").into(), wall::color_text, Op::DeskColor),
             ]);
             rows.extend(wall::link::rows());
             rows.extend(wall::lock::rows());
@@ -147,28 +188,23 @@ pub(crate) fn pages_for(build: impl Fn(usize) -> bool) -> Vec<Page> {
                 rows
             }),
         },
-        Page { title: t!("Панель задач", "Topbar", ar: "Topbar", ja: "トップバー", pt: "Topbar", zh: "任务栏", es: "Barra superior", de: "Topbar", fr: "Barre supérieure", tr: "Üst çubuk", tw: "工作列", ko: "상단 표시줄", uk: "Панель завдань", pl: "Pasek zadań").into(), rows: rows(TOPBAR_PAGE, &topbar_opts::rows) },
-        Page { title: t!("Меню правой кнопки", "Right-click menu", ar: "قائمة النقر بزر الماوس الأيمن", ja: "右クリック メニュー", pt: "Menu do botão direito", zh: "右键菜单", es: "Menú contextual", de: "Kontextmenü", fr: "Menu contextuel", tr: "Sağ tık menüsü", tw: "右鍵選單", ko: "마우스 오른쪽 버튼 메뉴", uk: "Меню правої кнопки", pl: "Menu prawego przycisku").into(), rows: rows(MENU_PAGE, &menu_rows) },
-        Page { title: t!("Безопасность", "Security", ar: "الأمان", ja: "セキュリティ", pt: "Segurança", zh: "安全", es: "Seguridad", de: "Sicherheit", fr: "Sécurité", tr: "Güvenlik", tw: "安全性", ko: "보안", uk: "Безпека", pl: "Bezpieczeństwo").into(), rows: rows(SECURITY_PAGE, &security::rows) },
-        Page { title: t!("Горячие клавиши", "Shortcuts", ar: "الاختصارات", ja: "ショートカット", pt: "Atalhos", zh: "快捷键", es: "Atajos", tw: "快速鍵", uk: "Гарячі клавіші", fr: "Raccourcis", de: "Tastenkürzel", tr: "Kısayollar", pl: "Skróty klawiszowe").into(), rows: rows(SHORTCUTS_PAGE, &shortcuts_rows) },
-        Page { title: t!("Обновления WinRust", "WinRust Updates", ar: "تحديثات WinRust", ja: "WinRust 更新", pt: "Atualizações do WinRust", zh: "WinRust 更新", es: "Actualizaciones de WinRust", de: "WinRust-Updates", fr: "Mises à jour WinRust", tr: "WinRust Güncellemeleri", tw: "WinRust 更新", ko: "WinRust 업데이트", uk: "Оновлення WinRust", pl: "Aktualizacje WinRust").into(), rows: rows(WINRUST_UPDATE_PAGE, &winrust_update_rows) },
+        Page { title: tr!("rust_settings.taskbar").into(), rows: rows(TOPBAR_PAGE, &topbar_opts::rows) },
+        Page { title: tr!("rust_settings.explorer_context_menu").into(), rows: rows(MENU_PAGE, &menu_rows) },
+        Page { title: tr!("rust_settings.security").into(), rows: rows(SECURITY_PAGE, &security::rows) },
+        Page { title: tr!("rust_settings.shortcuts").into(), rows: rows(SHORTCUTS_PAGE, &shortcuts_rows) },
+        Page { title: tr!("rust_settings.winrust_updates").into(), rows: rows(WINRUST_UPDATE_PAGE, &winrust_update_rows) },
         Page {
-            title: t!("О системе", "About", ja: "バージョン情報", pt: "Sobre", zh: "关于", es: "Acerca de", de: "Info", fr: "À propos", tr: "Hakkında", tw: "關於", ko: "정보", uk: "Про систему", ar: "حول", pl: "Informacje").into(),
+            title: tr!("rust_settings.about").into(),
             rows: rows(ABOUT_PAGE, &|| {
-                let mut rows = vec![
-                    head(t!("Устройство", "Device", ja: "デバイス", pt: "Dispositivo", zh: "设备", es: "Dispositivo", de: "Gerät", fr: "Appareil", tr: "Aygıt", tw: "裝置", uk: "Пристрій", ar: "الجهاز", pl: "Urządzenie")),
-                    Row::Info(t!("Имя компьютера", "Computer name", ja: "コンピューター名", pt: "Nome do computador", zh: "计算机名", es: "Nombre del equipo", de: "Computername", fr: "Nom de l’ordinateur", tr: "Bilgisayar adı", tw: "電腦名稱", uk: "Ім'я комп'ютера", ar: "اسم الكمبيوتر", pl: "Nazwa komputera").into(), std::env::var("COMPUTERNAME").unwrap_or_default()),
-                    Row::Info(t!("Процессор", "Processor", ja: "プロセッサ", pt: "Processador", zh: "处理器", es: "Procesador", de: "Prozessor", fr: "Processeur", tr: "İşlemci", tw: "處理器", uk: "Процесор", ar: "المعالج", pl: "Procesor").into(), cpu.clone()),
-                    Row::Info(t!("Оперативная память", "Memory", ja: "メモリ", pt: "Memória", zh: "内存", es: "Memoria", de: "Arbeitsspeicher", fr: "Mémoire", tr: "Bellek", tw: "記憶體", uk: "Оперативна пам'ять", ar: "الذاكرة", pl: "Pamięć").into(), ram.clone()),
-                ];
+                let mut rows = device_rows(std::env::var("COMPUTERNAME").unwrap_or_default(), cpu.clone(), ram.clone());
                 rows.extend(about_storage_rows());
                 rows.extend([
                     head("Windows"),
-                    Row::Info(t!("Выпуск", "Edition", ar: "الطبعة", ja: "エディション", pt: "Edição", zh: "发行版", es: "Edición", fr: "Édition", tr: "Sürüm", tw: "發行版本", uk: "Випуск", de: "Edition", pl: "Wydanie").into(), os_name(&reg("ProductName"), build)),
-                    Row::Info(t!("Версия", "Version", ar: "الإصدار", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本", uk: "Версія", fr: "Version", de: "Version", tr: "Sürüm", pl: "Wersja").into(), reg("DisplayVersion")),
-                    Row::Info(t!("Сборка", "Build", ar: "البنية", ja: "ビルド", pt: "Compilação", zh: "内部版本", es: "Compilación", fr: "Numéro de build", tr: "Derleme", tw: "組建", uk: "Збірка", de: "Build", pl: "Kompilacja").into(), reg("CurrentBuild")),
+                ]);
+                rows.extend(windows_rows(os_name(&reg("ProductName"), build), reg("DisplayVersion"), reg("CurrentBuild")));
+                rows.extend([
                     head("WinRust"),
-                    Row::Info(t!("Версия", "Version", ar: "الإصدار", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本", uk: "Версія", fr: "Version", de: "Version", tr: "Sürüm", pl: "Wersja").into(), winrust_version()),
+                    Row::Info(tr!("rust_settings.version_2").into(), winrust_version()),
                     // About keeps installed version visible; update controls live on the WinRust Updates page.
                 ]);
                 rows
@@ -188,4 +224,79 @@ pub(crate) fn page_visible_with(page: usize, has_topbar: bool) -> bool {
 
 pub(crate) fn page_visible(page: usize) -> bool {
     page_visible_with(page, topbar_installed())
+}
+
+fn personalization_rows() -> Vec<Row> {
+    let head = |s: &str| Row::Header(s.into());
+    let mut rows = look::appearance_rows();
+    look::caelestia::sync_rows(&mut rows);
+    rows.extend(look::colors::rows());
+    rows.push(head(tr!("rust_settings.winrust_bar_desktop")));
+    rows.extend(look::personal_rows());
+    rows.push(topbar_opts::tiler::row());
+    rows.push(hinted(Row::Switch(tr!("rust_settings.show_mini_button_ctrl_m").into(), || Some(crate::mini::button_visible()), Op::MiniButton),
+                    tr!("rust_settings.shows_the_compact_mini_window_toggle_in")));
+    rows.extend(startmenu_rows::rows());
+    crate::deskicon_rows::append(&mut rows); // desktop icons controlled by Windows' desktop icon settings
+    rows.extend(crate::explorer_opts::rows()); // file extensions and deletion behaviour shared with rust-explorer
+    rows.extend([
+        head(tr!("rust_settings.windows_theme")),
+        hinted(toggle_row(tr!("rust_settings.dark_theme_for_apps"), PERSONALIZE, "AppsUseLightTheme", 0, 1),
+                    tr!("rust_settings.switches_light_or_dark_mode_inside_app_w")),
+        hinted(toggle_row(tr!("rust_settings.dark_theme_for_the_system"), PERSONALIZE, "SystemUsesLightTheme", 0, 1),
+                    tr!("rust_settings.switches_light_or_dark_mode_for_the_task")),
+        hinted(toggle_row(tr!("rust_settings.transparency_effects"), PERSONALIZE, "EnableTransparency", 1, 1),
+                    tr!("rust_settings.translucent_blur_mica_and_acrylic_behind")),
+        hinted(toggle_row(tr!("rust_settings.accent_color_on_title_bars"), r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 1, 0),
+                    tr!("rust_settings.tints_active_window_title_bars_and_borde")),
+        head(tr!("rust_settings.interface_font")),
+        Row::Item(tr!("rust_settings.ui_font").into(), winrust_common::style::ui_face().to_string(), Cmd::UiFont),
+        Row::Item(tr!("rust_settings.reset_ui_font").into(), tr!("rust_settings.default_3").into(), Cmd::ResetUiFont),
+        head(tr!("rust_settings.language")),
+        Row::Cycle(tr!("rust_settings.interface_language").into(), lang_text, Op::UiLang),
+    ]);
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn personalization_sections_have_headers_in_order_and_keep_every_row() {
+        let rows = personalization_rows();
+        assert!(matches!(rows.first(), Some(Row::Header(_))));
+        let headers: Vec<usize> = rows.iter().enumerate().filter_map(|(i, r)| matches!(r, Row::Header(_)).then_some(i)).collect();
+        assert_eq!(headers.len(), 10);
+        assert!(headers.windows(2).all(|w| w[1] > w[0] + 1), "every section must have at least one row");
+        let pos = |pred: fn(&Row) -> bool| rows.iter().position(pred).expect("missing expected row");
+        let order = [
+            pos(|r| matches!(r, Row::Cycle(_, _, Op::Gallery))),
+            pos(|r| matches!(r, Row::Swatches(0) | Row::Info(..))),
+            pos(|r| matches!(r, Row::Hint(inner, _) if matches!(inner.as_ref(), Row::Switch(_, _, Op::Aurora)))),
+            pos(|r| matches!(r, Row::Hint(inner, _) if matches!(inner.as_ref(), Row::Switch(_, _, Op::Terminal)))),
+            pos(|r| matches!(r, Row::Hint(inner, _) if matches!(inner.as_ref(), Row::Cycle(_, _, Op::Look(7))))),
+            pos(|r| matches!(r, Row::Cycle(_, _, Op::Look(10)))),
+            pos(|r| matches!(r, Row::Hint(inner, _) if matches!(inner.as_ref(), Row::Cycle(_, _, Op::Look(8))))),
+            pos(|r| matches!(r, Row::Hint(inner, _) if matches!(inner.as_ref(), Row::Cycle(_, _, Op::Look(9))))),
+            pos(|r| matches!(r, Row::Switch(_, _, Op::BarFlag(_)))),
+            pos(|r| matches!(r, Row::Hint(inner, _) if matches!(inner.as_ref(), Row::Switch(_, _, Op::MiniButton)))),
+            pos(|r| matches!(r, Row::Switch(_, _, Op::StartList))),
+            pos(|r| matches!(r, Row::Switch(_, _, Op::StartGroups))),
+            pos(|r| matches!(r, Row::Item(_, _, Cmd::ThemesPage))),
+            pos(|r| matches!(r, Row::Cycle(_, _, Op::ExplorerOpt(0)))),
+            pos(|r| matches!(r, Row::Switch(_, _, Op::ExplorerFlag(3)))),
+            pos(|r| matches!(r, Row::Switch(_, _, Op::ExplorerFlag(0)))),
+            pos(|r| matches!(r, Row::Switch(_, _, Op::ExplorerFlag(1)))),
+            pos(|r| matches!(r, Row::Switch(_, _, Op::ExplorerFlag(2)))),
+            pos(|r| matches!(r, Row::Hint(inner, _) if matches!(inner.as_ref(), Row::Toggle { name: "AppsUseLightTheme", .. }))),
+            pos(|r| matches!(r, Row::Hint(inner, _) if matches!(inner.as_ref(), Row::Toggle { name: "SystemUsesLightTheme", .. }))),
+            pos(|r| matches!(r, Row::Hint(inner, _) if matches!(inner.as_ref(), Row::Toggle { name: "EnableTransparency", .. }))),
+            pos(|r| matches!(r, Row::Hint(inner, _) if matches!(inner.as_ref(), Row::Toggle { name: "ColorPrevalence", .. }))),
+            pos(|r| matches!(r, Row::Item(_, _, Cmd::UiFont))),
+            pos(|r| matches!(r, Row::Item(_, _, Cmd::ResetUiFont))),
+            pos(|r| matches!(r, Row::Cycle(_, _, Op::UiLang))),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "rows out of expected order: {order:?}");
+    }
 }

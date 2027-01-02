@@ -1,9 +1,15 @@
 use std::{ffi::c_void, path::{Path, PathBuf}};
 use windows::{core::*, Win32::{Foundation::*, System::{Com::*, Ole::*, SystemServices::{MK_RBUTTON, MODIFIERKEYS_FLAGS}}, UI::{Shell::*, WindowsAndMessaging::*}}};
-use super::{fileop::{has_virtual_files, paste_data_object}, drop_util::{DropAt, handle_right_drop, hdrop_paths, takes_files, open_with_files, create_shortcut}};
+use super::{fileop::has_virtual_files, drop_util::{DropAt, drop_virtual_folder, handle_right_drop, has_hdrop_format, hdrop_paths, takes_files, open_with_files, create_shortcut, virtual_drop_effect}};
+
+mod background;
+pub(super) mod lifetime;
 
 #[implement(IDropTarget)]
-struct DropT { main: isize, own: isize, dragged: std::cell::RefCell<Vec<PathBuf>>, pin: std::cell::Cell<bool>, pin_ok: std::cell::Cell<bool>, lit: std::cell::Cell<isize>, right: std::cell::Cell<bool>, helper: Option<IDropTargetHelper>, virtual_files: std::cell::Cell<bool>, data: std::cell::RefCell<Option<IDataObject>>, orig_desc: std::cell::RefCell<Option<Vec<u8>>>, desc_set: std::cell::Cell<bool> }
+struct DropT { main: isize, own: isize, dragged: std::cell::RefCell<Vec<PathBuf>>, pin: std::cell::Cell<bool>, pin_ok: std::cell::Cell<bool>, lit: std::cell::Cell<isize>, right: std::cell::Cell<bool>, helper: Option<IDropTargetHelper>, helper_active: std::cell::Cell<bool>, virtual_files: std::cell::Cell<bool>, data: std::cell::RefCell<Option<IDataObject>>, orig_desc: std::cell::RefCell<Option<Vec<u8>>>, desc_set: std::cell::Cell<bool> }
+
+/// 桌面图标拖回桌面列表时禁用 `IDropTargetHelper`，只保留桌面自绘的半透明吸附预览，避免叠加白底浮动图。
+fn should_use_drop_helper(desk_dragging: bool, on_desk_list: bool) -> bool { !(desk_dragging && on_desk_list) }
 
 pub(super) fn transfer(keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT, paths: &[PathBuf], to: &std::path::Path) -> DROPEFFECT {
     DROPEFFECT(crate::drop_effect::choose(keys.0, allowed.0, paths, to))
@@ -12,6 +18,49 @@ pub(super) fn transfer(keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT, paths: &[P
 /// What a drop onto `to` really has to do: nothing for a folder onto itself, or a move into the folder it is in.
 pub(super) fn to_do(paths: Vec<PathBuf>, to: &std::path::Path, copy: bool) -> Vec<PathBuf> {
     paths.into_iter().filter(|p| !to.starts_with(p) && (copy || p.parent() != Some(to))).collect()
+}
+
+pub(super) struct DropPreview<'a> {
+    helper: Option<&'a IDropTargetHelper>,
+    data: Option<&'a IDataObject>,
+    point: POINT,
+}
+
+impl<'a> DropPreview<'a> {
+    pub(super) fn new(helper: Option<&'a IDropTargetHelper>, active: &std::cell::Cell<bool>, data: Option<&'a IDataObject>, pt: &POINTL) -> Self {
+        let helper = if active.replace(false) { helper } else { None };
+        Self { helper, data, point: POINT { x: pt.x, y: pt.y } }
+    }
+
+    pub(super) fn finish(&mut self, eff: DROPEFFECT) {
+        if let Some(helper) = self.helper.take() {
+            unsafe {
+                match self.data {
+                    Some(data) => { let _ = helper.Drop(data, &self.point, eff); }
+                    None => { let _ = helper.DragLeave(); }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DropPreview<'_> {
+    // OLE does not send DragLeave after Drop, even when Drop returns an error.
+    fn drop(&mut self) { self.finish(DROPEFFECT_NONE); }
+}
+
+pub(super) fn warn_virtual_drop(main: isize, data: &IDataObject, error: &Error) {
+    use crate::actions::{AfterTransfer, cancel_external, external_done, register_external};
+    if main == 0 { return; }
+    let super::Outcome::Failed(text) = super::failed(error.clone()) else { return; };
+    // The Shell shows its own error dialog for sources that offer virtual files.
+    if has_virtual_files(data) { return; }
+    // Let OLE return to the drag source before showing a modal warning.
+    let id = register_external(AfterTransfer::Refresh, None);
+    let done = external_done(id, false, false, Some(text));
+    if crate::wm::SHELL_TRANSFER.post(main, done).is_err() {
+        cancel_external(id);
+    }
 }
 
 impl DropT {
@@ -38,8 +87,12 @@ impl DropT {
         }
         self.pin.set(false);
         let list = crate::ST.with_borrow(|st| st.list);
-        unsafe { ScreenToClient(list, &mut p) };
-        let i = unsafe { crate::desk_alpha::drop_row(list, p) };
+        let i = if self.own == self.main && !crate::desk() {
+            if !background::over_list(self.main as _, list, p) { return None; }
+            -1 // card margins belong to the folder, not the nearest item
+        } else {
+            unsafe { ScreenToClient(list, &mut p); crate::desk_alpha::drop_row(list, p) }
+        };
         let row = crate::ST.with_borrow(|st| {
             let r = usize::try_from(i).ok().and_then(|i| st.rows.get(i)).filter(|r| !r.hdr && (r.dir || r.name == crate::BIN || takes_files(Path::new(&r.name))))?;
             let p = crate::exact::row_path(&st.dir, &r.name);
@@ -102,35 +155,36 @@ impl DropT {
                 }
                 Some(DropAt::Folder(to)) => {
                     let link = DROPEFFECT(crate::drop_effect::shortcut(k.0, (*e).0));
-                    if self.virtual_files.get() { DROPEFFECT(DROPEFFECT_COPY.0 & (*e).0) }
-                    else if link != DROPEFFECT_NONE { link } else { transfer(k, *e, &self.dragged.borrow(), &to) }
+                    if self.virtual_files.get() { virtual_drop_effect(*e) }
+                    else if link != DROPEFFECT_NONE { link }
+                    else { transfer(k, *e, &self.dragged.borrow(), &to) }
                 }
                 }
             }
         };
     }
-    fn notify_drop(&self, o: &Ref<'_, IDataObject>, pt: &POINTL, eff: DROPEFFECT) {
-        if let (Some(h), Ok(obj)) = (&self.helper, o.ok()) {
-            let p = POINT { x: pt.x, y: pt.y };
-            unsafe { let _ = h.Drop(obj, &p, eff); }
-        }
-    }
 }
 
 impl IDropTarget_Impl for DropT_Impl {
     fn DragEnter(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
-        let paths = o.ok().and_then(hdrop_paths).unwrap_or_default();
+        let has_hdrop = o.ok().is_ok_and(has_hdrop_format);
+        let paths = if has_hdrop { o.ok().and_then(hdrop_paths).unwrap_or_default() } else { Vec::new() };
         let obj = o.ok().ok();
         *self.data.borrow_mut() = obj.cloned();
         *self.orig_desc.borrow_mut() = obj.and_then(super::drop_util::take_drop_description);
         self.desc_set.set(false);
         self.pin_ok.set(!paths.is_empty() && paths.iter().all(|p| p.is_dir()));
-        self.virtual_files.set(paths.is_empty() && o.ok().is_ok_and(has_virtual_files));
+        // Accept both virtual-file drags (FileGroupDescriptorW: RDP, Outlook, 7-Zip) and delayed/empty CF_HDROP
+        // drags (Bandizip Fast Drag & Drop, delayed archive extractors) instead of rejecting them with DROPEFFECT_NONE.
+        self.virtual_files.set(paths.is_empty() && (has_hdrop || o.ok().is_ok_and(has_virtual_files)));
         *self.dragged.borrow_mut() = paths;
         self.right.set(k.contains(MK_RBUTTON));
         unsafe {
             self.offer(k, pt, e);
-            if let (Some(h), Ok(obj)) = (&self.helper, o.ok()) {
+            let on_desk_list = self.own == crate::ST.with_borrow(|st| st.list as isize);
+            let use_helper = should_use_drop_helper(crate::desk::dragging(), on_desk_list) && self.helper.is_some();
+            self.helper_active.set(use_helper && obj.is_some());
+            if use_helper && let (Some(h), Ok(obj)) = (&self.helper, o.ok()) {
                 let p = POINT { x: pt.x, y: pt.y };
                 let _ = h.DragEnter(HWND(self.own as *mut c_void), obj, &p, *e);
             }
@@ -144,7 +198,7 @@ impl IDropTarget_Impl for DropT_Impl {
         unsafe {
             self.offer(k, pt, e);
             self.sync_drop_hint();
-            if let Some(h) = &self.helper { let p = POINT { x: pt.x, y: pt.y }; let _ = h.DragOver(&p, *e); }
+            if self.helper_active.get() && let Some(h) = &self.helper { let p = POINT { x: pt.x, y: pt.y }; let _ = h.DragOver(&p, *e); }
         }
         Ok(())
     }
@@ -154,67 +208,71 @@ impl IDropTarget_Impl for DropT_Impl {
             let list = crate::ST.with_borrow(|st| st.list);
             if self.own == list as isize { crate::desk::hide_preview_ghost(list); }
         }
-        self.sync_drop_hint();
-        if let Some(h) = &self.helper { unsafe { let _ = h.DragLeave(); } }
+        self.dragged.take();
+        self.finish_input();
+        if self.helper_active.replace(false) && let Some(h) = &self.helper { unsafe { let _ = h.DragLeave(); } }
         Ok(())
     }
     fn Drop(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
+        let mut preview = DropPreview::new(self.helper.as_ref(), &self.helper_active, o.as_ref(), pt);
         let allowed = unsafe { *e };
         unsafe { *e = DROPEFFECT_NONE };
         let to = self.target(pt);
         let pin = self.pin.get();
+        let dragged = self.dragged.take();
         self.unlight();
+        self.finish_input();
         if pin {
             // dropped on the pane's empty part: pin the folders to Quick access, nothing is moved or copied
             let paths = hdrop_paths(o.ok()?)?;
             let hwnd = self.main as *mut c_void;
             for p in paths.iter().filter(|p| p.is_dir()) {
-                crate::menus::edit_pin(hwnd, p, crate::pins::Action::Pin);
+                crate::context_menus::edit_pin(hwnd, p, crate::pins::Action::Pin);
             }
             unsafe { *e = DROPEFFECT_LINK };
-            self.notify_drop(&o, pt, DROPEFFECT_LINK);
+            preview.finish(DROPEFFECT_LINK);
             return Ok(());
         }
         if crate::desk::dragging() {
             // desktop icons dropped back on the desktop: a move of the icons, not of the files (the dragger finishes it)
             crate::desk::dropped_here((pt.x, pt.y));
             unsafe { *e = DROPEFFECT_NONE };
-            self.notify_drop(&o, pt, DROPEFFECT_NONE);
             return Ok(());
         }
         let Some(to) = to else {
             unsafe { *e = DROPEFFECT_NONE };
-            self.notify_drop(&o, pt, DROPEFFECT_NONE);
             return Ok(());
         };
-        if self.right.get() {
-            if let Some(res) = handle_right_drop(self.main, o.ok()?, &self.dragged.borrow(), pt, allowed, &to, |eff| self.notify_drop(&o, pt, eff)) {
-                unsafe { *e = res? };
-                return Ok(());
-            }
+        if self.right.get()
+            && let Some(res) = handle_right_drop(self.main, o.ok()?, &dragged, pt, allowed, &to, |eff| preview.finish(eff))
+        {
+            unsafe { *e = res? };
+            return Ok(());
         }
-        if self.virtual_files.get() {
-            // no files on disk (a mail attachment): the folder's own drop target writes them
-            if let DropAt::Folder(dir) = &to {
-                let done = paste_data_object(HWND(self.main as *mut c_void), o.ok()?, dir)?;
-                let eff = if done { DROPEFFECT(DROPEFFECT_COPY.0 & allowed.0) } else { DROPEFFECT_NONE };
+        let paths = if self.virtual_files.get() {
+            // Re-check CF_HDROP once: delayed archivers may materialize temp paths in QueryContinueDrag right before Drop.
+            let late_paths = o.ok().and_then(hdrop_paths).unwrap_or_default();
+            if late_paths.is_empty()
+                && let DropAt::Folder(dir) = &to
+            {
+                preview.finish(virtual_drop_effect(allowed));
+                let data = o.ok()?;
+                let eff = drop_virtual_folder(self.main, data, dir, *pt, k, allowed)
+                    .inspect_err(|error| warn_virtual_drop(self.main, data, error))?;
                 unsafe { *e = eff };
-                self.notify_drop(&o, pt, eff);
-                if done { crate::undo::record_unsupported(); }
-                unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), crate::WM_APP, WPARAM(0), LPARAM(0)); }
                 return Ok(());
             }
-        }
-        let paths = hdrop_paths(o.ok()?)?;
+            late_paths
+        } else {
+            hdrop_paths(o.ok()?)?
+        };
         let (to, bin) = match to {
             DropAt::File(target) => {
-                if paths.is_empty() {
-                    self.notify_drop(&o, pt, DROPEFFECT_NONE);
-                } else {
+                if !paths.is_empty() {
                     open_with_files(HWND(self.main as *mut c_void), &target, &paths);
                     let eff = DROPEFFECT(DROPEFFECT_LINK.0 & allowed.0);
                     unsafe { *e = eff };
-                    self.notify_drop(&o, pt, eff);
+                    preview.finish(eff);
                 }
                 return Ok(());
             }
@@ -224,10 +282,9 @@ impl IDropTarget_Impl for DropT_Impl {
         if bin {
             // onto the Recycle Bin icon: into the bin, undoable, like Explorer
             if paths.is_empty() || allowed.0 & DROPEFFECT_MOVE.0 == 0 {
-                self.notify_drop(&o, pt, DROPEFFECT_NONE);
                 return Ok(());
             }
-            self.notify_drop(&o, pt, DROPEFFECT_MOVE);
+            preview.finish(DROPEFFECT_MOVE);
             if crate::undo::delete_to_bin(self.main as *mut c_void, &paths, &to) {
                 unsafe { *e = DROPEFFECT_MOVE }; // the source hears "moved" only when it was
             }
@@ -236,12 +293,11 @@ impl IDropTarget_Impl for DropT_Impl {
         }
         if from_bin(&paths) {
             unsafe { *e = DROPEFFECT_NONE }; // done here: the source must not delete anything
-            self.notify_drop(&o, pt, DROPEFFECT_NONE);
+            preview.finish(DROPEFFECT_NONE);
             return restore_dropped(self.main, &paths, &to);
         }
         if crate::drop_effect::shortcut(k.0, allowed.0) == DROPEFFECT_LINK.0 {
             if paths.is_empty() {
-                self.notify_drop(&o, pt, DROPEFFECT_NONE);
                 return Ok(());
             }
             let mut made = false;
@@ -253,10 +309,8 @@ impl IDropTarget_Impl for DropT_Impl {
             }
             if made {
                 unsafe { *e = DROPEFFECT_LINK };
-                self.notify_drop(&o, pt, DROPEFFECT_LINK);
+                preview.finish(DROPEFFECT_LINK);
                 unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), crate::WM_APP, WPARAM(0), LPARAM(0)); }
-            } else {
-                self.notify_drop(&o, pt, DROPEFFECT_NONE);
             }
             return Ok(());
         }
@@ -265,10 +319,9 @@ impl IDropTarget_Impl for DropT_Impl {
         let paths = to_do(paths, &to, copy);
         if paths.is_empty() || eff == DROPEFFECT_NONE {
             unsafe { *e = DROPEFFECT_NONE };
-            self.notify_drop(&o, pt, DROPEFFECT_NONE);
             return Ok(());
         }
-        self.notify_drop(&o, pt, eff);
+        preview.finish(eff);
         unsafe { *e = super::drop_async::dispatch_drop(self.main, o.ok().ok(), paths, to, !copy, eff, crate::actions::AfterTransfer::Refresh) };
         Ok(())
     }
@@ -276,7 +329,7 @@ impl IDropTarget_Impl for DropT_Impl {
 
 
 /// The dragged files are items of the Recycle Bin.
-pub(super) fn from_bin(paths: &[PathBuf]) -> bool { paths.iter().all(|p| crate::recycle::bin_item(p).is_some()) }
+pub(super) fn from_bin(paths: &[PathBuf]) -> bool { !paths.is_empty() && paths.iter().all(|p| crate::recycle::bin_item(p).is_some()) }
 
 /// Puts the bin's items `paths` into `to` under their own names: a plain move would bring the raw "$R..." files.
 pub(super) fn restore_dropped(main: isize, paths: &[PathBuf], to: &Path) -> Result<()> {
@@ -287,7 +340,35 @@ pub(super) fn restore_dropped(main: isize, paths: &[PathBuf], to: &Path) -> Resu
 
 pub fn register_drop(list: *mut c_void, main: isize) -> Result<()> {
     let helper = unsafe { CoCreateInstance::<_, IDropTargetHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() };
-    let t: IDropTarget = DropT { main, own: list as isize, dragged: Default::default(), pin: Default::default(), pin_ok: Default::default(), lit: std::cell::Cell::new(-1), right: Default::default(), helper, virtual_files: Default::default(), data: Default::default(), orig_desc: Default::default(), desc_set: Default::default() }.into();
-    unsafe { RegisterDragDrop(HWND(list), &t) }
+    let t: IDropTarget = DropT { main, own: list as isize, dragged: Default::default(), pin: Default::default(), pin_ok: Default::default(), lit: std::cell::Cell::new(-1), right: Default::default(), helper, helper_active: std::cell::Cell::new(false), virtual_files: Default::default(), data: Default::default(), orig_desc: Default::default(), desc_set: Default::default() }.into();
+    lifetime::register(HWND(list), &t)
+}
+
+#[cfg(test)]
+mod drop_helper_tests {
+    use super::{DropT, POINTL, should_use_drop_helper};
+    use crate::sh::tab_drop::drop_tests::assert_failed_virtual_drop;
+
+    #[test]
+    fn desktop_drag_skips_drop_helper_only_on_desktop_list() {
+        assert!(!should_use_drop_helper(true, true));
+        assert!(should_use_drop_helper(true, false));
+        assert!(should_use_drop_helper(false, true));
+        assert!(should_use_drop_helper(false, false));
+    }
+
+    #[test]
+    fn drop_t_clears_preview_when_virtual_file_drop_fails() {
+        let dest = std::env::temp_dir().join(format!("rust-explorer-missing-drop-preview-{}", std::process::id()));
+        assert!(!dest.exists());
+        crate::ST.with_borrow_mut(|st| st.dir = dest.clone());
+        assert_failed_virtual_drop(&dest, false, POINTL::default(), |helper| {
+            // A nonzero owner skips the parent and navigation hit tests without needing a window.
+            DropT { main: 0, own: 1, dragged: Default::default(), pin: Default::default(), pin_ok: Default::default(),
+                lit: std::cell::Cell::new(-1), right: Default::default(), helper: Some(helper), helper_active: Default::default(),
+                virtual_files: Default::default(), data: Default::default(), orig_desc: Default::default(),
+                desc_set: Default::default() }.into()
+        });
+    }
 }
 

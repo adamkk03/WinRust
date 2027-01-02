@@ -79,9 +79,8 @@ fn parse(text: &str) -> Prefs {
             Some(word @ ("pin" | "pin-px")) => {
                 let x = f.next().and_then(|s| s.parse::<i32>().ok());
                 let y = f.next().and_then(|s| s.parse::<i32>().ok());
-                if let (Some(x), Some(y), Some(name)) = (x, y, f.next()) {
-                    if !name.is_empty() { p.pins.insert(name.to_owned(), (x, y)); p.slots = word == "pin"; }
-                }
+                if let (Some(x), Some(y), Some(name)) = (x, y, f.next())
+                    && !name.is_empty() { p.pins.insert(name.to_owned(), (x, y)); p.slots = word == "pin"; }
             }
             _ => {}
         }
@@ -132,7 +131,7 @@ fn queue_from_layout(list: HWND, names: &[String], grid: &Grid, pins: &HashMap<S
 fn fixed_cells(list: HWND, names: &[String], grid: &Grid, pins: &HashMap<String, (i32, i32)>) -> HashSet<(i32, i32)> {
     let mut out = HashSet::new();
     for (i, name) in names.iter().enumerate() {
-        if special(name) { if let Some(cell) = grid.cell(pos(list, grid, i)) { out.insert(cell); } }
+        if special(name) && let Some(cell) = grid.cell(pos(list, grid, i)) { out.insert(cell); }
     }
     for (name, &at) in pins { if names.contains(name) { out.extend(grid.cell(at)); } }
     out
@@ -151,6 +150,27 @@ fn write_targets(list: HWND, names: &[String], grid: &Grid, targets: &HashMap<St
     snapshot(list).0 != before
 }
 
+/// While auto-sort is on, a right-click-created item holds its clicked cell as a pinned outlier: the queue
+/// layout in after_reload then leaves it exactly where it was placed, so creating lands like on an
+/// auto-sorted-off desktop. The pin drops with the next enable / Sort by, like every outlier mark.
+pub(crate) fn pin_new_item(list: HWND, name: &str, cell: (i32, i32)) {
+    let mut p = load();
+    if !p.enabled { return; }
+    p.pins_in_px(spacing(list));
+    p.pins.insert(name.to_owned(), cell);
+    store(&p);
+}
+
+/// The layout_grid hook: pin the right-click-created item of this pass, when there was one.
+pub(crate) fn hold_new_at(list: HWND, pending_name: Option<&str>, new_entries: &[(String, (i32, i32))]) {
+    let Some(name) = pending_name else { return };
+    // Pin under the entry's own spelling: `p.pins` is looked up by the exact list names, so the pending
+    // name's casing would silently miss when it differs.
+    if let Some((actual, cell)) = new_entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        pin_new_item(list, actual, *cell);
+    }
+}
+
 /// After a desktop refresh: in rule mode the queue is sorted again; in ordinary sequence mode only its current order is kept.
 pub(crate) fn after_reload(list: HWND) {
     let mut p = load();
@@ -164,9 +184,8 @@ pub(crate) fn after_reload(list: HWND) {
         sorted_queue(&rows, p.rule, &p.pins)
     };
     let fixed = fixed_cells(list, &names, &grid, &p.pins);
-    if let Some(targets) = queue_targets(&grid, &queue, &fixed) {
-        if write_targets(list, &names, &grid, &targets) { save(list); }
-    }
+    if let Some(targets) = queue_targets(&grid, &queue, &fixed)
+        && write_targets(list, &names, &grid, &targets) { save(list); }
 }
 
 /// Finish a drag while auto-sort is on. A drop on the tail appends; any other blank drop pins the selected outliers.

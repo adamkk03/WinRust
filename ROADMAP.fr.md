@@ -1,6 +1,6 @@
 # WinRust : feuille de route
 
-(Русская версия : [ROADMAP.ru.md](ROADMAP.ru.md) · [Version anglaise](ROADMAP.md))
+[English](ROADMAP.md) · [Русский](ROADMAP.ru.md) · **Français**
 
 Chaque élément indique le niveau de vérification : **tests** (tests unitaires), **compilé** (compile, jamais exécuté), **exécuté** (essayé manuellement sur un système réel), **e2e** (installation/désinstallation complète sur un système réel).
 
@@ -10,6 +10,7 @@ Chaque élément indique le niveau de vérification : **tests** (tests unitaires
 
 - **Mélangeur de volume intégré** (*compilé, testé ; jamais lancé sur un système réel*) : le bouton du mélangeur dans les réglages rapides et le menu du haut-parleur ouvrent désormais un panneau intégré avec changement de sortie audio et curseurs par application, au lieu de lancer l’ancien `SndVol.exe`.
 - **Programmes discrets en arrière-plan** (*testé ; jamais lancé sur un système réel, gain non mesuré*) : une nouvelle option de la page Vitesse, désactivée par défaut : les programmes dont toutes les fenêtres sont réduites passent en mode efficacité avec une priorité mémoire plus basse, et retrouvent leur pleine vitesse dès qu’une fenêtre est restaurée.
+- **Canal de mise à jour développeur** (*tests, aperçus UI isolés ; jamais lancé sur un système réel*) : option facultative **Recevoir les versions de développement** (désactivée par défaut) dans Paramètres WinRust → Mises à jour WinRust et dans WinRust Updater. La recherche est anonyme. Si les mises à jour automatiques sont activées et « Notifier uniquement » désactivé, WinRust installe automatiquement les versions signées et vérifiées. Les téléchargements non signés depuis Actions utilisent Git Credential Manager sans élévation et exigent une confirmation à chaque installation. À la désactivation, vous pouvez restaurer la version Stable signée ou attendre la prochaine version Stable. Le suivi distingue les commits de même version et permet de réessayer une mise à jour interrompue des modules.
 
 ### v0.8.9
 
@@ -74,7 +75,7 @@ Chaque élément indique le niveau de vérification : **tests** (tests unitaires
 - **Langue à chaud :** programmes actifs suivent le changement en une seconde sans redémarrage. Textes non traduits corrigés ; mods de démarrage retirés de la boutique. *compilé, tests ; pas essayé sur système réel*
 - **Carte de recherche comme barre de commandes :** Win+S l’ouvre si rs-launcher fonctionne ; calculatrice (Entrée copie), outils/paramètres par nom, `kill <name>`. *compilé, tests ; pas essayé sur système réel*
 
-- **Essai :** `plugin-launcher try [minutes]` et **Try for 15 minutes without installing** : barre lancée depuis dossier temporaire puis fermée, `topbar --restore` rétablit la barre Windows. *compilé ; pas essayé sur système réel*
+- **Essai :** `plugin-launcher try [minutes]` et **Try for 15 minutes without installing** si rien n’est installé et si le composant de la barre des tâches est sélectionné : barre lancée depuis dossier temporaire puis fermée, `topbar --restore` rétablit la barre Windows. *compilé ; pas essayé sur système réel*
 - **rust-explorer, Corbeille (#219)** : Corbeille sur bureau (suppression par dépôt, icône vide/pleine) et fenêtre dédiée : restaurer, tout restaurer, suppression définitive, vider, recherche, colonnes triables. Tri mémorisé (#218), Maj+clic droit copie chemin (#239) ; PR @cute-johnny : champ de nom à la création (#249), « Afficher dans le dossier » défile jusqu’au fichier (#250), survol sans sélection (#247). *compilé, tests ; fenêtre essayée, PR testées par auteur*
 - **Corrections :** barre Windows masquée sur tous écrans (#252), fenêtre maximisée encadrée non prise pour plein écran (#237), applis lancées au premier plan (#207), boutons redémarrer/arrêter désactivables (#208), grandes cartes Alt+Tab (#190), Wi-Fi conservé si Windows refuse les détails (#174), police glyphes liée à taille icônes (#236, @enthonyaraujo) ; applis Store sans Explorer (#242, @ErrrChill) ; touches reshell fonctionnent au-dessus d’autres applis. Placeholder chrome-rs retiré. *compilé, tests ; pas tout essayé sur système réel*
 

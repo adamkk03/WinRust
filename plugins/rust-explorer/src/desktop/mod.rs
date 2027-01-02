@@ -8,6 +8,7 @@ pub(super) use background::*;
 
 mod app_menu;
 mod menu;
+mod shell_bg;
 pub(crate) mod shadow;
 pub(super) use menu::bg_menu;
 
@@ -23,6 +24,13 @@ fn bin_query_needed(last: Option<&BinStamp>, now: &BinStamp, known: bool) -> boo
     !known || last.map(Vec::as_slice) != Some(now.as_slice())
 }
 
+fn publish_bin_result(state: &std::sync::atomic::AtomicU8, hwnd: HWND, full: bool) {
+    let now = if full { 2 } else { 1 };
+    if state.swap(now, Relaxed) != now && !hwnd.is_null() {
+        unsafe { PostMessageW(hwnd, crate::wm::WM_BIN_ICON, 0, 0); }
+    }
+}
+
 /// Write times of each local drive's user `$Recycle.Bin\<sid>` folder; no handle is kept open (safe for eject).
 pub(super) fn bin_stamp(sid: &str) -> BinStamp {
     recycle::drives().into_iter().map(|root| {
@@ -31,29 +39,32 @@ pub(super) fn bin_stamp(sid: &str) -> BinStamp {
     }).collect()
 }
 
-fn wake_bin_worker() {
+pub(crate) fn wake_bin_worker(hwnd: HWND, force: bool) {
     use std::sync::{OnceLock, mpsc::{SyncSender, sync_channel}};
-    static BIN_TX: OnceLock<SyncSender<()>> = OnceLock::new();
+    static FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static BIN_TX: OnceLock<SyncSender<usize>> = OnceLock::new();
+    if force { FORCE.store(true, Relaxed); }
     let tx = BIN_TX.get_or_init(|| {
-        let (tx, rx) = sync_channel::<()>(1);
+        let (tx, rx) = sync_channel::<usize>(1);
         std::thread::spawn(move || {
             use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
             let sid = recycle::user_sid();
             let mut last: Option<BinStamp> = None;
-            while rx.recv().is_ok() {
+            while let Ok(hwnd) = rx.recv() {
+                let force = FORCE.swap(false, Relaxed);
                 let stamp = sid.as_deref().map(bin_stamp);
                 let known = BIN_FULL.load(Relaxed) != 0;
-                if stamp.as_ref().is_some_and(|now| !bin_query_needed(last.as_ref(), now, known)) { continue; }
+                if !force && stamp.as_ref().is_some_and(|now| !bin_query_needed(last.as_ref(), now, known)) { continue; }
                 let mut q = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, i64Size: 0, i64NumItems: 0 };
                 if unsafe { SHQueryRecycleBinW(ptr::null(), &mut q) } >= 0 {
-                    BIN_FULL.store(if q.i64NumItems > 0 { 2 } else { 1 }, Relaxed);
+                    publish_bin_result(&BIN_FULL, hwnd as HWND, q.i64NumItems > 0);
                     last = stamp;
                 }
             }
         });
         tx
     });
-    let _ = tx.try_send(());
+    let _ = tx.try_send(hwnd as usize);
 }
 
 pub(super) fn is_bin(p: &std::path::Path) -> bool { p.file_name().is_some_and(|n| n == BIN) }
@@ -61,7 +72,13 @@ pub(super) fn is_bin(p: &std::path::Path) -> bool { p.file_name().is_some_and(|n
 /// The desktop's 2 s timer: the bin icon turns empty / full when its contents change, whoever emptied or filled it.
 pub(super) fn follow_bin(list: HWND) {
     if bin_hidden() { return; }
-    wake_bin_worker();
+    unsafe { wake_bin_worker(GetParent(list), false); }
+    show_bin(list);
+}
+
+/// Apply a completed worker result on the desktop UI thread.
+pub(crate) fn show_bin(list: HWND) {
+    if bin_hidden() { return; }
     let now = BIN_FULL.load(Relaxed);
     if now == 0 || BIN_SHOWN.replace(now) == now { return; }
     let i = ST.with_borrow_mut(|st| st.rows.iter_mut().position(|r| r.name == BIN).inspect(|&i| st.rows[i].icon = -1));
@@ -176,6 +193,19 @@ pub(super) fn desktop_row_spacing(height: i32, desired: i32) -> i32 {
     desktop_col_spacing(height, desired)
 }
 
+/// Normal labels have two lines. Include the gap below the icon and room for the shadow.
+pub(super) fn desktop_row_minimum() -> i32 {
+    let icon = desk_metrics::desktop_metrics(desktop_scale()).0;
+    ui::sc(icon) + ui::sc(5) + 2 * unsafe { desk_alpha::label_line_height() } + ui::sc(2)
+}
+
+pub(super) fn readable_row_spacing(height: i32, desired: i32, minimum: i32) -> i32 {
+    let fitted = desktop_row_spacing(height, desired);
+    if fitted >= minimum { return fitted; }
+    // Drop a row only when fitting the extra row would clip the labels.
+    (height / (height / minimum).max(1)).max(minimum)
+}
+
 pub(super) fn set_desktop_spacing(list: HWND) -> bool {
     if list.is_null() { return false; }
     let (_, desired_cx, desired_cy) = desk_metrics::desktop_metrics(desktop_scale());
@@ -184,7 +214,8 @@ pub(super) fn set_desktop_spacing(list: HWND) -> bool {
     let width = (unsafe { GetSystemMetrics(SM_CXSCREEN) }) - left - right;
     let height = (unsafe { GetSystemMetrics(SM_CYSCREEN) }) - desk_top() - desk_bottom();
     let cx = desktop_col_spacing(width, ui::sc(desired_cx));
-    let cy = desktop_row_spacing(height, ui::sc(desired_cy + desk_metrics::label_cell_extra(desktop_label_size())));
+    let desired = ui::sc(desired_cy + desk_metrics::label_cell_extra(desktop_label_size()));
+    let cy = readable_row_spacing(height, desired, desktop_row_minimum());
     let want = ((cy as isize & 0xFFFF) << 16) | (cx as isize & 0xFFFF);
     if put(list, LVM_GETITEMSPACING, 0, 0) == want { return false; }
     put(list, LVM_SETICONSPACING, 0, want);
@@ -272,7 +303,7 @@ pub(super) fn claim_desktop_instance() -> Option<DesktopGuard> {
     let marked = winrust_common::launch::args().skip(1).any(|a| a == SESSION_USER_ARG);
     if hand_over_to_session_user(winrust_common::proc::elevated(), marked, winrust_common::launch::has_session_user_token)
         && let Ok(exe) = std::env::current_exe()
-        && winrust_common::launch::executable_args(&exe, &["--desktop", SESSION_USER_ARG])
+        && winrust_common::launch::session_user_args(&exe, &["--desktop", SESSION_USER_ARG])
     {
         return None;
     }
@@ -281,7 +312,7 @@ pub(super) fn claim_desktop_instance() -> Option<DesktopGuard> {
     })
 }
 
-fn claim_named_desktop_mutex(name: &str) -> Option<DesktopGuard> {
+pub(super) fn claim_named_desktop_mutex(name: &str) -> Option<DesktopGuard> {
     use windows_sys::Win32::System::Threading::CreateMutexW;
     unsafe {
         let h = CreateMutexW(ptr::null(), 0, w(name).as_ptr());
@@ -384,6 +415,36 @@ mod tests {
     }
 
     #[test]
+    fn last_desktop_row_fits_the_icon_and_two_lines_across_modes() {
+        let modes = [(1280, 720), (1366, 768), (1920, 1080), (2560, 1440), (2880, 1800),
+                     (3840, 2160), (3440, 1440), (1080, 1920), (1920, 1200)];
+        for (w, h) in modes {
+            for dpi in [96, 120, 144, 168, 192, 216, 240] {
+                let px = |d| sc_dpi(d, dpi);
+                for size in DESKTOP_SIZES {
+                    let (icon, _, wanted) = desk_metrics::desktop_metrics(size);
+                    for label in [85, 100, 125] {
+                        let line = desk_metrics::scaled_label_px(px(16), label);
+                        let desired = px(wanted + desk_metrics::label_cell_extra(label));
+                        let content = px(icon) + px(5) + 2 * line;
+                        for reserved in [0, px(48), px(72)] {
+                            let height = h - reserved - px(8) - px(4);
+                            let pitch = super::readable_row_spacing(height, desired, content + px(2));
+                            let rows = height / pitch;
+                            assert!(rows > 0 && pitch >= content, "{w}x{h} at {dpi} DPI");
+                            let bottom = px(8) + (rows - 1) * pitch + content;
+                            assert!(bottom <= h - reserved, "{w}x{h} at {dpi} DPI, bottom {bottom}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(super::readable_row_spacing(1020, 98, 87), 92);
+        assert_eq!(super::readable_row_spacing(1680, 196, 174), 186);
+        assert!(super::readable_row_spacing(688, 98, 89) >= 89);
+    }
+
+    #[test]
     fn desktop_spacing_handles_degenerate_and_narrow_spans() {
         for bad in [-100, 0] {
             assert_eq!(desktop_col_spacing(bad, 78), 78);
@@ -427,6 +488,29 @@ mod tests {
         assert!(bin_query_needed(Some(&s1), &s2, true));
         assert!(bin_query_needed(Some(&s1), &s_drive, true));
         assert!(bin_query_needed(Some(&s_none), &s1, true));
+    }
+
+    #[test]
+    fn bin_worker_posts_a_message_only_when_the_icon_changes() {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let hwnd = CreateWindowExW(0, crate::w("STATIC").as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0,
+                HWND_MESSAGE, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            assert!(!hwnd.is_null());
+            let state = AtomicU8::new(2);
+            std::thread::scope(|scope| {
+                let handle = hwnd as usize;
+                let state = &state;
+                scope.spawn(move || super::publish_bin_result(state, handle as _, false)).join().unwrap();
+            });
+            let mut message = MSG::default();
+            assert_ne!(PeekMessageW(&mut message, hwnd, crate::wm::WM_BIN_ICON, crate::wm::WM_BIN_ICON, PM_REMOVE), 0);
+            assert_eq!(state.load(Relaxed), 1);
+            super::publish_bin_result(&state, hwnd, false);
+            assert_eq!(PeekMessageW(&mut message, hwnd, crate::wm::WM_BIN_ICON, crate::wm::WM_BIN_ICON, PM_REMOVE), 0);
+            DestroyWindow(hwnd);
+        }
     }
 
     #[test]

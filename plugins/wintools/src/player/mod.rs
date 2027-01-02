@@ -1,6 +1,7 @@
 //! Audio and video through Media Foundation (MFPlay), so whatever codecs Windows has. The playlist is the file's folder,
 //! or what was dropped / loaded from .m3u. Subtitles come from .srt files and show in a strip under the picture.
 //! The window is hand-painted in the WinRust palette (draw.rs, theme.rs): it takes the style picked in the bar live.
+mod delete;
 mod gdip;
 mod icons;
 mod layout;
@@ -10,14 +11,13 @@ mod playlist;
 mod state;
 mod wndproc;
 
-
 use gdip as g;
 use media::{mfplay_create, no_mfplay, open_all};
 use wndproc::proc;
 use crate::gui::*;
 use std::path::PathBuf;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use winrust_common::t;
+use winrust_common::tr;
 
 pub fn run(path: Option<PathBuf>) {
     if mfplay_create().is_none() {
@@ -29,13 +29,12 @@ pub fn run(path: Option<PathBuf>) {
     }
     g::start();
     state::load_vol();
-    let h = window("wintools-player", t!("Плеер", "Player", tw: "媒體播放器", uk: "Плеєр", ar: "المشغّل", es: "Reproductor", fr: "Lecteur", de: "Player", tr: "Oynatıcı", pl: "Odtwarzacz"), 900, 580, proc, MAIN, 0);
+    let h = window("wintools-player", tr!("wintools.player_2"), 900, 580, proc, MAIN, 0);
     if let Some(p) = path {
         open_all(h, vec![p]);
     }
     crate::gui::run(h, &[(false, VK_LEFT, 40), (false, VK_RIGHT, 41), (false, VK_UP, 42), (false, VK_DOWN, 43), (false, VK_SPACE, 5), (true, b'O' as u16, 3), (false, VK_PRIOR, 4), (false, VK_NEXT, 6), (false, VK_F11, 21), (false, b'F' as u16, 21), (false, VK_ESCAPE, 25), (false, b'L' as u16, 22), (false, b'M' as u16, 26)]);
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -212,5 +211,50 @@ mod tests {
         // never more than before: with no length, only subtitles and the open wait repaint
         assert!(!tick_repaints(None, paused, 0, false, false));
         assert!(tick_repaints(None, paused, 0, false, true));
+    }
+
+    #[test]
+    fn trash_button_hit_requires_loaded_file_and_ignores_fullscreen() {
+        use super::{layout::hit, state::{EMPTY_GEOM, Geom, Part, Track, clear_file, r, set_current}};
+
+        let g = Geom { trash_btn: r(60, 40, 88, 68), vol_icon: r(96, 40, 122, 68), ..EMPTY_GEOM };
+        clear_file();
+        assert!(hit(&g, 74, 54) == Part::None);
+        set_current(&Track::file(PathBuf::from("clip.mp4")).unwrap());
+        assert!(hit(&g, 74, 54) == Part::Trash);
+        assert!(hit(&g, 108, 54) == Part::Speaker);
+        assert!(hit(&Geom { full: true, ..g }, 74, 54) == Part::None);
+        clear_file();
+    }
+
+    #[test]
+    fn delete_helpers_encode_paths_prompt_and_advance_playlist() {
+        use super::delete::{confirm_text, double_null, next_after_remove};
+        use std::path::Path;
+
+        let abs = std::path::absolute("a.mp4").unwrap();
+        let encoded = double_null(&abs).unwrap();
+        assert!(encoded.ends_with(&[0, 0]));
+        assert_eq!(PathBuf::from(String::from_utf16_lossy(&encoded[..encoded.len() - 2])), abs);
+        assert!(double_null(Path::new("relative.mp4")).is_none());
+        assert!(double_null(&std::path::absolute("a*.mp4").unwrap()).is_none());
+
+        let video_msg = confirm_text(Path::new(r"C:\clips\clutch.mp4"));
+        assert!(video_msg.contains("clutch.mp4"));
+        let audio_msg = confirm_text(Path::new(r"C:\music\song.flac"));
+        assert!(audio_msg.contains("song.flac"));
+        assert_ne!(
+            video_msg.replace("clutch.mp4", "{name}"),
+            audio_msg.replace("song.flac", "{name}"),
+        );
+
+        let mut files = vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4"), PathBuf::from("a.mp4")];
+        assert_eq!(next_after_remove(&mut files, Some(2), Path::new("a.mp4")), Some(1));
+        assert_eq!(files, [PathBuf::from("a.mp4"), PathBuf::from("b.mp4")]);
+        assert_eq!(next_after_remove(&mut files, Some(1), Path::new("missing.mp4")), Some(1));
+        assert_eq!(next_after_remove(&mut files, Some(0), Path::new("a.mp4")), Some(0));
+        assert_eq!(files, [PathBuf::from("b.mp4")]);
+        assert_eq!(next_after_remove(&mut files, Some(0), Path::new("b.mp4")), None);
+        assert!(files.is_empty());
     }
 }

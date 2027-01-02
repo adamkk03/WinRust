@@ -78,15 +78,27 @@ unsafe fn extract_hicon(hicon: HICON) -> Option<(i32, i32, Vec<u32>)> {
     res
 }
 
-unsafe fn shil_icon(shil: i32, idx: i32) -> HICON {
+pub(crate) unsafe fn shil_icon(shil: i32, idx: i32) -> HICON {
     let Ok(il) = SHGetImageList::<IImageList>(shil) else { return ptr::null_mut() };
     il.GetIcon(idx, ILD_TRANSPARENT).map_or(ptr::null_mut(), |h| h.0 as HICON)
 }
 
+/// A shell image-list icon with a registered overlay composited into it by the shell.
+pub(crate) unsafe fn shil_icon_overlay(shil: i32, idx: i32, overlay: u8) -> HICON {
+    let Ok(il) = SHGetImageList::<IImageList>(shil) else { return ptr::null_mut() };
+    let flags = ILD_TRANSPARENT | ((overlay as u32 & 0xF) << 8); // INDEXTOOVERLAYMASK
+    il.GetIcon(idx, flags).map_or(ptr::null_mut(), |h| h.0 as HICON)
+}
+
 /// The native icon size of a shell image list (it follows the system DPI).
-unsafe fn shil_px(shil: i32) -> i32 {
+pub(crate) unsafe fn shil_px(shil: i32) -> i32 {
     let (mut cx, mut cy) = (0, 0);
     SHGetImageList::<IImageList>(shil).and_then(|il| il.GetIconSize(&mut cx, &mut cy)).map_or(48, |_| cx)
+}
+
+/// True when an extracted 32-bit ARGB icon bitmap contains at least one visible (non-transparent) pixel.
+pub fn has_visible_pixels(argb: &[u32]) -> bool {
+    argb.iter().any(|&p| (p >> 24) > 8)
 }
 
 unsafe fn build_scaled(idx: i32, px: i32) -> Option<(Box<[u32]>, *mut GpBitmap)> {
@@ -101,11 +113,24 @@ unsafe fn build_scaled(idx: i32, px: i32) -> Option<(Box<[u32]>, *mut GpBitmap)>
     if hi.is_null() { return None; }
     let mut ext = extract_hicon(hi);
     DestroyIcon(hi);
-    if want == SHIL_JUMBO as i32 && ext.as_ref().is_some_and(|(w, h, a)| is_jumbo_corner_icon(*w, *h, a, shil_px(SHIL_EXTRALARGE as i32))) {
-        let fb = shil_icon(SHIL_EXTRALARGE as i32, idx);
-        if !fb.is_null() { if let Some(e2) = extract_hicon(fb) { ext = Some(e2); } DestroyIcon(fb); }
+    let xl_px = if want == SHIL_JUMBO as i32 { shil_px(SHIL_EXTRALARGE as i32) } else { 0 };
+    let bad_jumbo = want == SHIL_JUMBO as i32
+        && ext.as_ref().is_none_or(|(w, h, a)| !has_visible_pixels(a) || is_jumbo_corner_icon(*w, *h, a, xl_px));
+    if bad_jumbo {
+        for fallback_shil in [SHIL_EXTRALARGE as i32, SHIL_LARGE as i32] {
+            let fb = shil_icon(fallback_shil, idx);
+            if !fb.is_null() {
+                let e2 = extract_hicon(fb);
+                DestroyIcon(fb);
+                if let Some((w, h, a)) = e2 && has_visible_pixels(&a) {
+                    ext = Some((w, h, a));
+                    break;
+                }
+            }
+        }
     }
     let (sw, sh, src_px) = ext?;
+    if !has_visible_pixels(&src_px) { return None; }
     scale_to_px(sw, sh, src_px, px)
 }
 
@@ -163,6 +188,11 @@ pub unsafe fn icon_hbitmap(idx: i32, px: i32) -> HBITMAP {
 
 pub unsafe fn clear_cache(new_px: i32) {
     PX.set(new_px.max(1));
+    CACHE.with_borrow_mut(|m| m.clear());
+}
+
+/// Drops extracted icon pixels when the shell's image lists or file associations change, keeping the current DPI.
+pub(crate) fn invalidate_cache() {
     CACHE.with_borrow_mut(|m| m.clear());
 }
 
@@ -265,7 +295,30 @@ mod tests {
     }
 
     #[test]
+    fn invalidation_clears_icon_pixels_without_changing_the_active_dpi() {
+        let icon = || CachedIcon { gp: ptr::null_mut(), _buf: Box::new([]) };
+        PX.set(32);
+        CACHE.with_borrow_mut(|m| for px in [32, 48, 64] { m.insert((7, px), icon()); });
+        invalidate_cache();
+        assert!(CACHE.with_borrow(|m| m.is_empty()), "image-list changes must not leave old pixels cached");
+        assert_eq!(PX.get(), 32, "the next lookup still uses the active icon size");
+        unsafe { clear_cache(48); }
+        assert_eq!(PX.get(), 48);
+        CACHE.with_borrow_mut(|m| m.clear());
+    }
+
+    #[test]
     fn colorref_converts_to_argb() {
         assert_eq!(argb(0x80, 0x0033_2211), 0x8011_2233);
+    }
+
+    #[test]
+    fn visible_pixel_check_rejects_blank_or_invisible_alpha_buffers() {
+        assert!(!has_visible_pixels(&[]));
+        assert!(!has_visible_pixels(&[0x0000_0000; 64]));
+        assert!(!has_visible_pixels(&[0x08FF_FFFF; 16]));
+        let mut buf = vec![0u32; 64];
+        buf[20] = 0x0911_2233;
+        assert!(has_visible_pixels(&buf));
     }
 }

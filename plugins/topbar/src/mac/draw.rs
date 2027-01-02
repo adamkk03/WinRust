@@ -10,7 +10,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let _l = liquid::Span::new("    layout");
     let l = layout(cr.right);
     if !second::lent() {
-        tray::note_notify_span(argus::tray_start(l.apps.0, l.sys.0), l.clock.1, cr.right, false);
+        tray::note_notify_span(argus::tray_start(l.apps.0, l.wid.0, l.sys.0), l.clock.1, cr.right, false);
     }
     drop(_l);
     let fg = GetForegroundWindow();
@@ -49,7 +49,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         field(dc, r, hv(SEARCH, hot == SEARCH) + press_t(SEARCH), (r.bottom - r.top) / 2);
         magnifier(dc, (r.left + sc(19)) as f32, mid as f32, sc(13) as f32, mark, 0.6);
         SelectObject(dc, f_txt);
-        text(dc, t!("Поиск", "Search", ar: "البحث", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", tw: "搜尋", uk: "Пошук", fr: "Rechercher", de: "Suchen", tr: "Ara", pl: "Szukaj"), RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, pal().dim, DT_LEFT);
+        text(dc, tr!("topbar.search"), RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, pal().dim, DT_LEFT);
     }
     if n > 1 && apps_x0() > pad() {
         divider(dc, apps_x0() - divider_room() / 2, h);
@@ -103,7 +103,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     });
     RestoreDC(dc, saved);
     let apps_right = if n > 1 { (a0 + (n - 1) * l.bw).min(apps_limit) } else { a0 - divider_room() };
-    divider(dc, apps_right + divider_room() / 2, h);
+    if crate::opt(crate::Opt::NoTrayLine) == 0 { divider(dc, apps_right + divider_room() / 2, h); }
 
     drop(_a);
     let _r = liquid::Span::new("    right");
@@ -135,14 +135,14 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         }
     });
     SelectObject(dc, f_txt);
-    draw_widgets(dc, &l, top, bot);
+    draw_widgets(dc, &l, top, bot, bar_alpha());
     paint_power(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
     let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
     let (st, vink) = status();
     wash(dc, cell(tb.left, st.lang), lit(LANG, hot == LANG), sc(8));
     let grp = RECT { left: tb.left + st.pill, top, right: tb.right, bottom: bot };
     let has_grp = net_slot() > 0 || vol_slot() > 0 || BAT.get().0 >= 0 || st.dev_n > 0;
-    let tg = hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I | DEV_I) || fly::is_open(fly::Kind::Quick));
+    let tg = hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I | DEV_I) || fly::is_open(fly::Kind::Quick) || fly::is_open(fly::Kind::Mixer));
     if has_grp { wash(dc, grp, tg * 0.1 + press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)).max(press_t(DEV_I)) * 0.07, sc(8)); }
     SelectObject(dc, f_small);
     if st.lang > 0 { paint_language(dc, cell(tb.left, st.lang), mix(ink, pal().dim, 0.3)); }
@@ -161,7 +161,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         let x = tb.left + st.bat.0;
         let (bw, bh) = (st.bat.1, st.bat.2);
         let by = mid - bh / 2;
-        if !crate::status::themes::battery(dc, x + bw/2, mid, bw, battery_color(pct, ac, SAVER.load(Relaxed), mark)) {
+        if !(opt(Opt::SystemIcons) != 0 && crate::status::themes::battery(dc, x + bw/2, mid, bw, battery_color(pct, ac, SAVER.load(Relaxed), mark))) {
             let g = canvas(dc);
             if !g.is_null() {
                 let mut pen: *mut GpPen = null_mut();
@@ -183,6 +183,9 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 GdipDeletePath(nub);
                 GdipDeleteBrush(br as *mut GpBrush);
                 GdipDeleteGraphics(g);
+                if ac {
+                    bolt(dc, crate::paint::inner_bolt_rect(RECT { left: x, top: by, right: x + bw, bottom: by + bh }, sc(2).max(2)));
+                }
             }
         }
         if st.pct >= 0 {
@@ -194,9 +197,15 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         let devs = crate::devbat::list();
         for (slot, d) in st.devs[..st.dev_n].iter().zip(&devs) {
             SelectObject(dc, f_glyph);
-            text(dc, d.glyph, RECT { left: tb.left + slot.glyph, top, right: tb.left + slot.glyph + slot.glyph_w, bottom: bot }, mark, DT_CENTER);
+            let right = tb.left + slot.glyph + slot.glyph_w;
+            text(dc, d.glyph, RECT { left: tb.left + slot.glyph, top, right, bottom: bot }, mark, DT_CENTER);
+            if d.charging {
+                let y = mid - st.wifi.1 / 2;
+                bolt(dc, RECT { left: right, top: y, right: tb.left + slot.pct, bottom: y + st.wifi.1 });
+            }
             SelectObject(dc, f_small);
-            text(dc, &format!("{}%", d.pct), RECT { left: tb.left + slot.pct, top, right: tb.right + sc(40), bottom: bot }, if d.pct <= 15 { BAD } else { ink }, DT_LEFT | DT_NOCLIP);
+            let color = battery_color(d.pct.into(), d.charging, false, ink);
+            text(dc, &format!("{}%", d.pct), RECT { left: tb.left + slot.pct, top, right: tb.right + sc(40), bottom: bot }, color, DT_LEFT | DT_NOCLIP);
         }
     }
     // the bell: lit in the accent with their number when notifications wait

@@ -8,7 +8,7 @@ type ShUnlockShared = unsafe extern "system" fn(*mut core::ffi::c_void) -> i32;
 
 /// Decoded `WM_COPYDATA` (`dwData == 0`) payload from `shell32!SHAppBarMessage` (`APPBARMSGDATAV2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct AppBarMsg {
+pub(crate) struct AppBarMsg {
     pub cb_size: u32, pub hwnd: isize, pub callback: u32, pub edge: u32,
     pub rc: [i32; 4], pub lparam: i64, pub message: u32, pub shared: usize, pub pid: u32,
 }
@@ -32,7 +32,7 @@ thread_local! {
 
 /// Parses `APPBARMSGDATAV2` in both x64 (`>= 0x40` bytes: 8-byte handle at `0x30`, pid at `0x38`) and
 /// WoW64 (`0x34..0x40` bytes: 4-byte handle at `0x2C`, pid at `0x30`). `APPBARDATAV2` is `0x28` bytes in both.
-pub(super) fn parse_appbar_msg(d: &[u8]) -> Option<AppBarMsg> {
+pub(crate) fn parse_appbar_msg(d: &[u8]) -> Option<AppBarMsg> {
     if d.len() < 0x34 { return None; }
     let u = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
     let i = |o: usize| i32::from_le_bytes(d[o..o + 4].try_into().unwrap());
@@ -153,7 +153,7 @@ impl AppBarRegistry {
         let mut dirty = Vec::new();
         self.bars.retain(|b| {
             if alive(b.hwnd) { return true; }
-            if let Some(m) = b.pos.map(|p| p.monitor) { if !dirty.contains(&m) { dirty.push(m); } }
+            if let Some(m) = b.pos.map(|p| p.monitor) && !dirty.contains(&m) { dirty.push(m); }
             false
         });
         let notify = dirty.iter().flat_map(|&m| self.notify_on(m, 0, 0)).collect();
@@ -169,7 +169,7 @@ impl AppBarRegistry {
 fn shlwapi_shared() -> Option<(ShLockShared, ShUnlockShared)> {
     static FNS: OnceLock<Option<(ShLockShared, ShUnlockShared)>> = OnceLock::new();
     *FNS.get_or_init(|| unsafe {
-        let lib = LoadLibraryW(wide("shlwapi.dll").as_ptr());
+        let lib = winrust_common::load_system_dll("shlwapi.dll");
         if lib.is_null() { return None; }
         let (lock, unlock) = (GetProcAddress(lib, c"SHLockShared".as_ptr().cast())?, GetProcAddress(lib, c"SHUnlockShared".as_ptr().cast())?);
         Some((std::mem::transmute::<_, ShLockShared>(lock), std::mem::transmute::<_, ShUnlockShared>(unlock)))

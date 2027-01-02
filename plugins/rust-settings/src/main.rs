@@ -18,7 +18,7 @@
 // Defender's MpCmdRun.exe and wevtutil.exe with fixed arguments (plus the folder picked for a scan). No shell, no strings run as commands.
 // Display: resolution, refresh rate, scale (undocumented DisplayConfig type -4, the one Windows' Settings uses), orientation, HDR.
 // Several displays: pick the display the rows act on, extend/duplicate/one screen only (confirmed like a resolution), make main.
-// shortcut: night light is a colour filter of our own (a gamma ramp kept by a helper process), not Windows' schedule-driven one (an undocumented per-build blob).
+// Night light shares Windows strength with Topbar. The gamma helper still serves legacy schedules.
 #[macro_use]
 extern crate winrust_common;
 mod handlers;
@@ -28,10 +28,12 @@ mod backdrop;
 mod bright;
 mod bt;
 mod chrome;
+mod com;
 mod default_apps;
 mod disk;
 mod display;
 mod events;
+mod export;
 use events::*;
 mod ext;
 mod fields;
@@ -47,10 +49,12 @@ mod net;
 mod netdata;
 mod overview;
 mod power;
+mod power_cache;
 mod power_mode;
 mod sys;
 mod wall;
 mod wifi;
+mod whats_new;
 mod wu;
 mod labels;
 mod live;
@@ -59,6 +63,7 @@ mod topbar_opts;
 mod startmenu_rows; // Start menu appearance switches on Personalization
 mod rows;
 mod deskicon_rows; // desktop-icon switches on the Appearance page
+mod explorer_opts; // file-manager extension and deletion switches shared with rust-explorer
 mod security;
 mod sidebar;
 mod draw;
@@ -101,14 +106,33 @@ fn start_page(arg: Option<&str>) -> Option<usize> {
     (!a.is_empty() && !a.eq_ignore_ascii_case("ms-settings:")).then(|| page_for(a))
 }
 
+/// Optional initial Installed apps search query from CLI arguments (only for the Apps page).
+fn start_app_query(start: Option<usize>, arg: Option<&str>) -> Option<String> {
+    (start == Some(APPS_PAGE))
+        .then(|| arg.map(normalize_app_query))
+        .flatten()
+        .filter(|s| !s.is_empty())
+}
+
+/// Whether cold launch in full mode should auto-focus the sidebar search field.
+fn should_autofocus_search(mini_active: bool, has_app_query: bool, has_modal: bool) -> bool {
+    !mini_active && !has_app_query && !has_modal
+}
+
 fn main() {
     winrust_common::crash::log_panics("rust-settings");
     let args: Vec<String> = winrust_common::launch::args().collect();
     if args.get(1).map(String::as_str) == Some("--sec") {
         std::process::exit(security::run_cli(&args[2..])); // elevated helper for system security writes
     }
+    if args.get(1).map(String::as_str) == Some("--wu-install") {
+        std::process::exit(wu::run_cli(&args[2..])); // elevated helper that installs Windows updates
+    }
     if args.get(1).map(String::as_str) == Some("--set-dns") {
         std::process::exit(net::dns::run_cli(&args[2..])); // elevated helper for adapter DNS writes
+    }
+    if args.get(1).map(String::as_str) == Some("--set-ip") {
+        std::process::exit(net::ip::run_cli(&args[2..])); // elevated helper for adapter IPv4 writes
     }
     if args.get(1).map(String::as_str) == Some("--restart-component") {
         let target = args.get(2).map(String::as_str).unwrap_or("all");
@@ -122,6 +146,9 @@ fn main() {
         };
         std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
+    if args.get(1).map(String::as_str) == Some("--retry-plugin-refresh") {
+        std::process::exit(rows::run_retry_plugin_refresh_cli()); // elevated offline helper for legacy-safe retry
+    }
     if args.get(1).map(String::as_str) == Some("--fetch") {
         return winrust_common::terminal::fetch(); // the greeting of the WinRust profile of Windows Terminal
     }
@@ -129,18 +156,23 @@ fn main() {
         return ext::night_helper(); // the colour filter's background process, see ext.rs
     }
     // the bar's quick settings tile switches the same filter as the Display page
-    if let [_, cmd, k] = &args[..] {
-        if cmd == "--nightset" {
-            return ext::set_night(k.parse().unwrap_or(0));
+    if let [_, cmd, k] = &args[..]
+        && cmd == "--nightset" {
+            std::process::exit(if k.parse().is_ok_and(ext::set_night) { 0 } else { 1 });
         }
-    }
     let arg1 = args.get(1).map(String::as_str);
-    let start = start_page(arg1);
+    // a search outside this window opens one setting
+    let wanted = args.get(2).filter(|_| arg1 == Some(winrust_common::settings::index::SETTING_ARG)).map(String::as_str);
+    let hit = wanted.and_then(export::wanted);
+    let start = hit.as_ref().map(|h| h.page).or_else(|| start_page(arg1.filter(|_| wanted.is_none())));
+    let app_query = start_app_query(start, args.get(2).map(String::as_str));
+    let find_bt = start == Some(BT_PAGE) && args.get(2).is_some_and(|a| a == "--find");
     let class = wide("WinRustSettings");
     let apply_ver = arg1.and_then(winrust_common::install::parse_apply_uri);
-    let mini_start = mini::load() && start.is_none() && apply_ver.is_none();
-    // Share one window per desktop. An update URI must always run its own action.
-    let _home_instance = if apply_ver.is_none() {
+    let dev_action = arg1.and_then(winrust_common::install::parse_dev_uri);
+    let mini_start = mini::load() && start.is_none() && apply_ver.is_none() && dev_action.is_none();
+    // Share one window per desktop. Update URIs must always run their own action.
+    let _home_instance = if apply_ver.is_none() && dev_action.is_none() {
         use std::os::windows::io::{FromRawHandle, OwnedHandle};
         let name = wide(&format!(r"Local\WinRust.Settings.Home.{}", unsafe { GetDesktopWindow() } as usize));
         unsafe {
@@ -148,7 +180,7 @@ fn main() {
             let starting = !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS;
             let guard = (!h.is_null()).then(|| OwnedHandle::from_raw_handle(h));
             let old = FindWindowW(class.as_ptr(), null());
-            if !old.is_null() && mini::reuse(old,start) { return; }
+            if !old.is_null() && mini::reuse(old, start, app_query.as_deref(), find_bt, wanted) { return; }
             if starting && old.is_null() { return; } // two quick clicks before the first window exists
             guard
         }
@@ -165,12 +197,13 @@ fn main() {
         APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout) = (pg, start.unwrap_or(0), dpi, lay));
         APP.with_borrow_mut(|a| a.home = start.is_none());
         overview::read_display();
+        whats_new::load();
         refresh_fonts();
         let inst = GetModuleHandleW(null());
         let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
         let p = winrust_common::place::centered(1010 * dpi / 96, 740 * dpi / 96);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ar: "الإعدادات", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", uk: "Параметри", pl: "Ustawienia")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(tr!("rust_settings.settings")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
         frame(hwnd);
         winrust_common::icons::apply(hwnd, 1);
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
@@ -193,18 +226,28 @@ fn main() {
         UpdateWindow(hwnd);
         // Win+I is handled by the bar's keyboard hook, so showing alone may not grant focus (#3417).
         winrust_common::fg::force(hwnd);
-        if let Some(ver) = apply_ver {
-            let already = winrust_common::install::installed_version()
-                .and_then(|cur| winrust_common::install::parse_ver(&cur))
-                .zip(winrust_common::install::parse_ver(&ver))
-                .is_some_and(|(cur, tgt)| cur >= tgt);
-            if !already {
+        if let Some(ver) = apply_ver
+            && winrust_common::install::filter_stable_release(
+                Some(ver.clone()), winrust_common::install::installed_version().as_deref(),
+                winrust_common::install::dev_wait_baseline().as_deref(), winrust_common::install::update_channel(),
+            ).is_some() {
                 run_winrust_apply(ver);
             }
-        }
         if !mini::active() { overview::refresh(); bt::refresh(ping); }
         if let Some(page) = start {
             goto(hwnd, page); // reads the page fresh and starts what it needs (a Wi-Fi scan, the Bluetooth lists)
+            if find_bt { find_bluetooth(); }
+            if dev_action.is_some() { rows::handle_dev_notice(); }
+            if let Some(q) = app_query.as_deref() {
+                apply_app_query(hwnd, q);
+            }
+            if let Some(hit) = hit {
+                find::open(hwnd, hit);
+            }
+        }
+        let has_modal = APP.with_borrow(|a| a.prompt.is_some() || a.pick.is_some());
+        if should_autofocus_search(mini::active(), app_query.is_some(), has_modal) {
+            sidebar::focus_search(hwnd);
         }
         if !mini::active() { SetTimer(hwnd, 2, 4000, None); SetTimer(hwnd, FILL_TIMER, 10, None); }
         let mut m: MSG = std::mem::zeroed();
@@ -213,6 +256,7 @@ fn main() {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+        winrust_common::night_light::shutdown();
     }
 }
 
@@ -356,5 +400,49 @@ mod tests {
         assert_eq!((page_for("ms-settings:powersleep"), page_for("ms-settings:storagesense")), (2, 2));
         assert_eq!((start_page(None), start_page(Some("")), start_page(Some("  ")), start_page(Some("ms-settings:")), start_page(Some(" MS-Settings: "))), (None, None, None, None, None));
         assert_eq!((start_page(Some("ms-settings:display")), start_page(Some("sound"))), (Some(0), Some(1)));
+    }
+
+    #[test]
+    fn start_app_query_normalizes_and_scopes_to_apps_page() {
+        assert_eq!(start_app_query(Some(APPS_PAGE), Some("  Firefox\r\n ")).as_deref(), Some("Firefox"));
+        assert_eq!(start_app_query(Some(APPS_PAGE), Some("   ")), None);
+        assert_eq!(start_app_query(Some(0), Some("Firefox")), None);
+        assert_eq!(start_app_query(None, Some("Firefox")), None);
+        let long = "a".repeat(300);
+        assert_eq!(normalize_app_query(&long).len(), 256);
+    }
+
+    #[test]
+    fn auto_app_query_falls_back_to_full_list_only_when_unmatched() {
+        let apps = [program("Mozilla Firefox", "20250101"), program("7-Zip", "")];
+        let mut a = App { scroll: 40, armed: Some("7-Zip".into()), hover: Some(1), ..App::default() };
+        filter_apps(&mut a, "Firefox");
+        a.app_query_auto = true;
+        assert!(!fallback_unmatched_auto_query(&mut a, &apps));
+        assert_eq!(a.app_query, "firefox");
+        assert!(!a.app_query_auto);
+
+        let mut b = App { scroll: 40, armed: Some("7-Zip".into()), hover: Some(1), ..App::default() };
+        filter_apps(&mut b, "Portable Tool");
+        b.app_query_auto = true;
+        assert!(fallback_unmatched_auto_query(&mut b, &apps));
+        assert_eq!(b.app_query, "");
+        assert!(!b.app_query_auto);
+        assert_eq!((b.scroll, b.hover, b.armed), (0, None, None));
+
+        // Manual searches with no matches keep the query so "No matching apps" stays shown.
+        let mut c = App::default();
+        filter_apps(&mut c, "Portable Tool");
+        assert!(!fallback_unmatched_auto_query(&mut c, &apps));
+        assert_eq!(c.app_query, "portable tool");
+    }
+
+    #[test]
+    fn cold_launch_autofocus_search_requires_full_mode_without_app_query_or_modal() {
+        assert!(should_autofocus_search(false, false, false));
+        assert!(!should_autofocus_search(true, false, false));
+        assert!(!should_autofocus_search(false, true, false));
+        assert!(!should_autofocus_search(false, false, true));
+        assert!(!should_autofocus_search(true, true, true));
     }
 }

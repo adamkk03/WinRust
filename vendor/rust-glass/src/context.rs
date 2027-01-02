@@ -297,12 +297,12 @@ pub struct Context {
     hits: Vec<Hit>,
     prev_hits: Vec<Hit>,
     pub(crate) hovered: Option<Id>,
-    scroll_target: [Option<Id>; 2],
+    pub(crate) scroll_target: [Option<Id>; 2],
     pub(crate) active: Option<Id>,
     pub(crate) focus: Option<Id>,
     focus_by_key: bool,
     focus_list: Vec<Id>,
-    focus_seen: bool,
+    pub(crate) focus_seen: bool,
     /// A widget that got focus from the keyboard or a screen reader and should
     /// be scrolled into view, with the frames left to find it.
     pub(crate) reveal: Option<(Id, u8)>,
@@ -354,11 +354,15 @@ impl Default for Context {
 impl Context {
     /// Creates the state of a window with the default theme.
     pub fn new() -> Self {
+        Self::with_text(TextEngine::new())
+    }
+
+    pub(crate) fn with_text(text: TextEngine) -> Self {
         Self {
             input: Input::new(),
             theme: Theme::default(),
             paint: Paint::default(),
-            text: TextEngine::new(),
+            text,
             time: 0.0,
             dt: 0.0,
             frame: 0,
@@ -430,6 +434,11 @@ impl Context {
         self.ime_area = None;
         self.reveal_rect = None;
         self.input.begin(events, time);
+        if self.input.cancelled {
+            self.active = None;
+            self.drag = None;
+            self.repaint = true;
+        }
         self.access.nodes.clear();
         self.access.requests.clear();
         for e in events {

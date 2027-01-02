@@ -3,6 +3,7 @@
 use crate::{gpu, hw, suspect, sys};
 use std::collections::{HashMap, HashSet};
 use sysinfo::System;
+use winrust_common::storage::DriveHealth;
 
 type Luid = (u32, i32);
 
@@ -11,6 +12,11 @@ type Luid = (u32, i32);
 pub struct Slow {
     /// Видеоадаптеры (LUID, производитель), чью температуру читать; пусто — не читать.
     pub(super) temps_of: Vec<(Luid, u32)>,
+    /// Whether the disk temperatures are on the screen.
+    pub(super) want_disk_temps: bool,
+    disk_temps_read: bool,
+    disk_health: HashMap<u32, DriveHealth>,
+    disk_health_next: f64,
     ticks: u32,
     secs: f64,
     prev: f64,
@@ -34,6 +40,9 @@ pub(super) struct SlowSample {
     pub storage: Option<hw::StorageTopology>,
     pub hung: Vec<(u32, String)>,
     pub temps: HashMap<Luid, f32>,
+    /// By disk number, only the disks that say one.
+    pub disk_temps: Option<HashMap<u32, f32>>,
+    pub disk_health: Option<HashMap<u32, DriveHealth>>,
     /// Процессы, файла которых нет.
     pub gone: HashSet<u32>,
     /// Only newly-resolved or PID-reused process owners.
@@ -67,6 +76,8 @@ impl Slow {
             storage,
             hung: sys::hung_windows(),
             temps: self.temps(),
+            disk_temps: self.disk_temps(&self.last_disks.clone(), disks_changed, winrust_common::storage::disk_temperature),
+            disk_health: self.disk_health(&self.last_disks.clone(), disks_changed, winrust_common::storage::disk_health),
             gone: self.gone(sys.processes().values().map(|p| (p.pid().as_u32(), p.exe().map(|e| e.display().to_string()).unwrap_or_default()))),
             new_users: resolve_users_with(&mut self.users, sys.processes().values().map(|p| (p.pid().as_u32(), p.start_time())), sys::process_user),
             disk_meta,
@@ -101,6 +112,28 @@ impl Slow {
         out
     }
 
+    /// While they are shown: at once, when the disks change, and every 5 s. A hard disk takes 30 ms to answer.
+    fn disk_temps(&mut self, disks: &[u32], changed: bool, read: impl Fn(u32) -> Option<f32>) -> Option<HashMap<u32, f32>> {
+        let due = self.want_disk_temps && (changed || !self.disk_temps_read || self.every(5.0));
+        self.disk_temps_read = self.want_disk_temps;
+        due.then(|| disks.iter().filter_map(|&n| Some((n, read(n)?))).collect())
+    }
+
+    /// While the disks are shown: at once, when they change, and every minute. A hard disk takes 130 ms to answer. One that is
+    /// spun down keeps what it said before.
+    fn disk_health(&mut self, disks: &[u32], changed: bool, read: impl Fn(u32) -> Option<DriveHealth>) -> Option<HashMap<u32, DriveHealth>> {
+        if changed {
+            self.disk_health.retain(|n, _| disks.contains(n));
+            self.disk_health_next = 0.0;
+        }
+        if !self.want_disk_temps || self.secs < self.disk_health_next {
+            return None;
+        }
+        self.disk_health_next = self.secs + 60.0;
+        self.disk_health.extend(disks.iter().filter_map(|&n| Some((n, read(n)?))));
+        Some(self.disk_health.clone())
+    }
+
     /// «Файла нет» подтверждаем двумя проверками подряд (через 3 с), иначе проверяем раз в минуту.
     fn gone(&mut self, procs: impl Iterator<Item = (u32, String)>) -> HashSet<u32> {
         let mut was = std::mem::take(&mut self.files); // завершившиеся процессы не переходят в новый список
@@ -128,12 +161,11 @@ fn resolve_users_with(
     let mut prev = std::mem::take(cache);
     let mut resolved = HashMap::new();
     for (pid, start_time) in procs {
-        if let Some((prev_start, user)) = prev.remove(&pid) {
-            if prev_start == start_time {
+        if let Some((prev_start, user)) = prev.remove(&pid)
+            && prev_start == start_time {
                 cache.insert(pid, (prev_start, user));
                 continue;
             }
-        }
         let user = lookup(pid);
         resolved.insert(pid, user.clone());
         cache.insert(pid, (start_time, user));
@@ -212,6 +244,48 @@ mod tests {
         });
         assert_eq!(r5, HashMap::from([(10, Some("carol".into()))]));
         assert_eq!(calls, vec![10]);
+    }
+
+    #[test]
+    fn disk_temperatures_are_read_only_while_shown_and_every_five_seconds() {
+        let asked = std::cell::Cell::new(0);
+        let mut s = Slow::default();
+        let mut tick = |shown: bool, disks: &[u32], changed: bool| {
+            s.pass(1.0);
+            s.want_disk_temps = shown;
+            s.disk_temps(disks, changed, |n| { asked.set(asked.get() + 1); (n != 7).then_some(40.0 + n as f32) })
+        };
+        assert_eq!(tick(false, &[0, 7], true), None);
+        assert_eq!(asked.get(), 0, "a disk nobody looks at is left alone");
+        assert_eq!(tick(true, &[0, 7], false), Some(HashMap::from([(0, 40.0)])), "at once; disk 7 has no sensor");
+        assert_eq!((tick(true, &[0, 7], false), tick(true, &[0, 7], false)), (None, None));
+        assert!(tick(true, &[0, 7], false).is_some(), "the fifth second");
+        assert_eq!(tick(true, &[0, 1], true), Some(HashMap::from([(0, 40.0), (1, 41.0)])), "a new disk does not wait");
+        assert_eq!(asked.get(), 6);
+    }
+
+    #[test]
+    fn disk_health_is_read_once_a_minute_and_survives_a_spun_down_disk() {
+        let (asked, asleep) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+        let mut s = Slow::default();
+        let mut tick = |shown: bool, disks: &[u32], changed: bool| {
+            s.pass(1.0);
+            s.want_disk_temps = shown;
+            let got = s.disk_health(disks, changed, |n| {
+                asked.set(asked.get() + 1);
+                (!asleep.get()).then_some(DriveHealth { hours: Some(n as u64), ..Default::default() })
+            });
+            got.map(|m| { let mut v: Vec<u32> = m.into_keys().collect(); v.sort(); v })
+        };
+        assert_eq!((tick(false, &[0, 1], true), asked.get()), (None, 0), "nobody looks");
+        assert_eq!(tick(true, &[0, 1], false), Some(vec![0, 1]));
+        tick(false, &[0, 1], false);
+        assert_eq!((0..58).filter_map(|_| tick(true, &[0, 1], false)).count(), 0, "the page opened again does not ask again");
+        asleep.set(true);
+        assert_eq!(tick(true, &[0, 1], false), Some(vec![0, 1]));
+        assert_eq!(asked.get(), 4);
+        tick(false, &[1], true); // unplugged while nobody looks
+        assert_eq!(tick(true, &[1], false), Some(vec![1]));
     }
 
     #[test]

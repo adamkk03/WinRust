@@ -1,6 +1,7 @@
 //! Start menu letter-index jump grid: state, pure grid layout, hit-testing, and painting.
 
 use super::*;
+use super::layout::{clip_to, viewport};
 
 thread_local! {
     pub(in crate::fly) static START_LETTERS: Cell<bool> = const { Cell::new(false) };
@@ -46,11 +47,10 @@ pub(in crate::fly) fn collect_letter_buckets(nodes: &[StartNode]) -> (HashSet<St
     let mut present = HashSet::new();
     let mut extra = Vec::new();
     for node in nodes {
-        if let StartNode::LetterHeader { label, .. } = node {
-            if present.insert(label.clone()) && !is_standard_bucket(label) {
+        if let StartNode::LetterHeader { label, .. } = node
+            && present.insert(label.clone()) && !is_standard_bucket(label) {
                 extra.push(label.clone());
             }
-        }
     }
     extra.sort();
     (present, extra)
@@ -153,38 +153,41 @@ pub(in crate::fly) fn letter_grid_area(w: i32) -> RECT {
 }
 
 pub(in crate::fly) fn start_letter_cells(w: i32) -> Vec<LetterCell> {
-    let layout = start_layout(w);
+    letter_cells_of(w, &start_layout(w))
+}
+
+fn letter_cells_of(w: i32, layout: &StartLayout) -> Vec<LetterCell> {
     let (present, extra) = collect_letter_buckets(&layout.nodes);
     letter_cells(&present, &extra, letter_grid_area(w))
 }
 
 /// Hit-test rects for the default Start menu viewport: either the active letter grid or the scrolled list/pins.
-pub(in crate::fly) fn start_content_rects(w: i32) -> Vec<(RECT, Act)> {
+pub(in crate::fly) fn start_content_rects(w: i32, layout: &StartLayout) -> Vec<(RECT, Act)> {
     if start_letters_active() {
-        return start_letter_cells(w)
+        return letter_cells_of(w, layout)
             .into_iter()
             .enumerate()
             .filter(|(_, cell)| cell.enabled)
             .map(|(i, cell)| (cell.rect, Act::JumpLetter(i)))
             .collect();
     }
-    let layout = start_layout(w);
-    let sy = SCROLL_Y.get();
+    let (dy, vp) = (list_y() - SCROLL_Y.get(), viewport()); // asked for once: most rows of a long list are out of view
+    let shown = |left, top, right, bottom| clip_to(r(left, top + dy, right, bottom + dy), vp);
     let mut nodes_v = Vec::new();
     for (node_idx, node) in layout.nodes.iter().enumerate() {
         match *node {
             StartNode::PinTile { idx, left, top, right, bottom } => {
-                if let Some(rc) = clip_to_vp(start_node_rect(left, top, right, bottom, sy)) {
+                if let Some(rc) = shown(left, top, right, bottom) {
                     nodes_v.push((rc, Act::PinItem(idx)));
                 }
             }
             StartNode::AppRow { idx, left, top, right, bottom, .. } => {
-                if let Some(rc) = clip_to_vp(start_node_rect(left, top, right, bottom, sy)) {
+                if let Some(rc) = shown(left, top, right, bottom) {
                     nodes_v.push((rc, Act::App(idx)));
                 }
             }
             StartNode::LetterHeader { top, bottom, .. } => {
-                if let Some(rc) = clip_to_vp(start_node_rect(12, top, w - 12, bottom, sy)) {
+                if let Some(rc) = shown(12, top, w - 12, bottom) {
                     nodes_v.push((rc, Act::LetterHeader(node_idx)));
                 }
             }
@@ -239,6 +242,7 @@ pub(in crate::fly) unsafe fn paint_start_letters(dc: HDC, w: i32, over: Option<A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::layout::LAYOUTS;
 
     fn rects_overlap(a: RECT, b: RECT) -> bool {
         a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
@@ -297,7 +301,7 @@ mod tests {
     #[test]
     fn letter_scroll_target_jumps_clamps_and_handles_missing() {
         let nodes = vec![
-            StartNode::SectionHeader { text: "All", top: 0, bottom: 34 },
+            StartNode::SectionHeader { text: "All", top: 0, bottom: 34, hint: None },
             StartNode::LetterHeader { label: "#".into(), top: 34, bottom: 58 },
             StartNode::AppRow { idx: 0, left: 12, top: 58, right: 548, bottom: 98, tile: false },
             StartNode::LetterHeader { label: "M".into(), top: 420, bottom: 444 },
@@ -385,8 +389,12 @@ mod tests {
         close_start_letters();
         FILTER_CACHE.set(None);
 
-        // 1. Unfiltered All apps list emits clickable LetterHeader rects.
+        // 1. Unfiltered All apps list emits clickable LetterHeader rects. Every pointer move asks for them: one layout serves
+        // the rows, the letter rail and the scrollbar.
+        let before = LAYOUTS.get();
         let base_rects = rects(Kind::Start);
+        assert_eq!(LAYOUTS.get() - before, 1);
+        assert!(base_rects.iter().any(|(_, a)| matches!(a, Act::App(_))) && base_rects.iter().any(|(_, a)| *a == Act::StartScroll));
         let first_header = base_rects.iter().find(|(_, a)| matches!(a, Act::LetterHeader(_))).copied();
         assert!(first_header.is_some(), "expected clickable LetterHeader in unfiltered Start list");
         let (hrc, hact) = first_header.unwrap();

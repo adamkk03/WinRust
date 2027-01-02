@@ -118,7 +118,23 @@ pub(super) unsafe fn draw_crisp_marquee(g: *mut GpGraphics, mr: RECT, accent: u3
     GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
 }
 
+thread_local! {
+    static LINE_HEIGHT: std::cell::Cell<Option<(u32, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Use the same GDI line height as the label renderer. Measure once per font / DPI.
+pub(crate) unsafe fn label_line_height() -> i32 {
+    let dpi = crate::ui::dpi_default();
+    if let Some((d, height)) = LINE_HEIGHT.get() && d == dpi { return height; }
+    let lf = desktop_logfont_for_dpi(dpi);
+    let height = gdi_text_mask(&lf, "Ag", 128, 1, 2).map_or(0, |mask| mask.3);
+    if height <= 0 { return (lf.lfHeight.abs() * 4 / 3).max(1); }
+    LINE_HEIGHT.set(Some((dpi, height)));
+    height
+}
+
 pub unsafe fn clear_label_cache() {
+    LINE_HEIGHT.set(None);
     LABELS.with_borrow_mut(|m| m.clear());
     SYS_FONT.with_borrow_mut(|f| *f = None);
     super::font::clear_font_cache();
@@ -138,14 +154,45 @@ pub(super) fn surface_is_ready() -> bool {
     !SURFACE_DIRTY.get() && SURFACE.with(|s| s.try_borrow().is_ok_and(|s| s.ready))
 }
 
-pub unsafe fn set_live(h: HWND, list: HWND, active: bool, cutouts: Vec<RECT>) {
+/// Absorb transient live-wallpaper host hides (e.g. Wallpaper Engine switching scenes) for 2.5 s
+/// regardless of whether timer 9 (150 ms) or timer 7 (2 s) is driving `check_live`.
+const LIVE_EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(2500);
+
+thread_local! {
+    static LIVE_EXIT_SINCE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+fn next_live_state(
+    was_live: bool,
+    active: bool,
+    since: Option<std::time::Instant>,
+    now: std::time::Instant,
+    grace: std::time::Duration,
+) -> (bool, Option<std::time::Instant>) {
+    if active { return (true, None); }
+    if !was_live { return (false, None); }
+    let start = since.unwrap_or(now);
+    if now.saturating_duration_since(start) < grace { (true, Some(start)) } else { (false, None) }
+}
+
+/// Switches the icon list between layered live-wallpaper mode and direct static-wallpaper painting.
+/// Only invalidates `list` on exit because `DESKTOP_STYLE` sets `WS_CLIPCHILDREN` and `list` already owns the icon surface.
+pub unsafe fn set_live(list: HWND, active: bool, cutouts: Vec<RECT>) {
     let was = LIVE_MODE.get();
-    let changed = STATE.with_borrow_mut(|s| { let ch = was != active || !rects_eq(&s.cutouts, &cutouts); s.cutouts = cutouts; s.pending = false; ch });
-    LIVE_MODE.set(active);
+    let now = std::time::Instant::now();
+    let (next_live, since) = next_live_state(was, active, LIVE_EXIT_SINCE.get(), now, LIVE_EXIT_GRACE);
+    LIVE_EXIT_SINCE.set(since);
+    let changed = STATE.with_borrow_mut(|s| {
+        let ch = was != next_live || !rects_eq(&s.cutouts, &cutouts);
+        s.cutouts = cutouts;
+        s.pending = false;
+        ch
+    });
+    LIVE_MODE.set(next_live);
     if !changed { return; }
     mark_surface_dirty();
     let ex = GetWindowLongPtrW(list, GWL_EXSTYLE);
-    if active {
+    if next_live {
         if !was {
             if (ex & WS_EX_LAYERED as isize) != 0 { SetWindowLongPtrW(list, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize)); }
             SetWindowLongPtrW(list, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
@@ -154,7 +201,7 @@ pub unsafe fn set_live(h: HWND, list: HWND, active: bool, cutouts: Vec<RECT>) {
     } else {
         SetWindowLongPtrW(list, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
         render_core(list, None, None);
-        RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+        InvalidateRect(list, ptr::null(), 0);
     }
 }
 
@@ -187,9 +234,8 @@ pub unsafe fn set_drag_ghost(list: HWND, ghost: Option<DragGhost>) {
     let new_rect = ghost.as_ref().and_then(drag_ghost_bounds);
     let old = STATE.with_borrow_mut(|s| std::mem::replace(&mut s.drag_ghost, ghost));
     let mut dirty = new_rect.unwrap_or(RECT { left: 0, top: 0, right: 0, bottom: 0 });
-    if let Some(g) = old {
-        if let Some(r) = drag_ghost_bounds(&g) { dirty = rect_union(dirty, r); }
-    }
+    if let Some(g) = old
+        && let Some(r) = drag_ghost_bounds(&g) { dirty = rect_union(dirty, r); }
     if !rect_empty(dirty) { render_core(list, Some(dirty), None); }
 }
 
@@ -236,6 +282,50 @@ fn label_bitmaps_are_cached_per_monitor_dpi() {
         clear_label_cache();
         assert!(LABELS.with_borrow(|m| m.is_empty()));
     }
+}
+
+#[test]
+fn last_row_uses_the_rendered_two_line_height_after_a_dpi_switch() {
+    unsafe {
+        let initial = crate::ui::sc(96) as u32;
+        for (dpi, height) in [(192, 1704), (96, 1032), (144, 1368), (96, 1032), (192, 1704)] {
+            crate::ui::set_dpi(dpi);
+            clear_label_cache();
+            let px = |v: i32| (v * dpi as i32 + 48) / 96;
+            let lf = desktop_logfont_for_dpi(dpi);
+            let text = gdi_text_mask(&lf, "A long desktop label to wrap over two lines", px(64), 2, 4).unwrap();
+            let line = gdi_text_mask(&lf, "Ag", px(64), 1, 4).unwrap().3;
+            assert_eq!(text.3, 2 * line);
+            let usable = height - px(8) - px(4);
+            let minimum = px(48) + px(5) + text.3 + px(2);
+            let pitch = crate::desktop::readable_row_spacing(usable, px(98), minimum);
+            let y = px(8) + (usable / pitch - 1) * pitch;
+            let (_, _, top) = super::compute_tile_rect(px(40), y, px(48), px(80), text.3,
+                px(6), px(5), px(6), px(1920), height);
+            assert!(top + text.3 <= height, "label clipped at {dpi} DPI");
+        }
+        crate::ui::set_dpi(initial);
+        clear_label_cache();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn live_exit_hysteresis_absorbs_transient_drop() {
+    let t0 = std::time::Instant::now();
+    let t1 = t0 + std::time::Duration::from_millis(150);
+    let t2 = t0 + std::time::Duration::from_millis(2000);
+    let t3 = t0 + std::time::Duration::from_millis(2600);
+    assert_eq!(next_live_state(false, false, None, t0, LIVE_EXIT_GRACE), (false, None));
+    assert_eq!(next_live_state(false, true, None, t0, LIVE_EXIT_GRACE), (true, None));
+    // First miss starts grace window; still stays live at 150ms and 2000ms.
+    assert_eq!(next_live_state(true, false, None, t0, LIVE_EXIT_GRACE), (true, Some(t0)));
+    assert_eq!(next_live_state(true, false, Some(t0), t1, LIVE_EXIT_GRACE), (true, Some(t0)));
+    assert_eq!(next_live_state(true, false, Some(t0), t2, LIVE_EXIT_GRACE), (true, Some(t0)));
+    // Recovery clears grace window.
+    assert_eq!(next_live_state(true, true, Some(t0), t2, LIVE_EXIT_GRACE), (true, None));
+    // Sustained drop past grace exits live mode.
+    assert_eq!(next_live_state(true, false, Some(t0), t3, LIVE_EXIT_GRACE), (false, None));
 }
 
 #[cfg(test)]

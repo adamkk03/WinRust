@@ -11,6 +11,17 @@ pub(super) fn search_rect(cw: i32, dpi: i32) -> (RECT, RECT) {
     (r, RECT { left: r.left + p(34), top: p(58), right: right - p(8), bottom: p(79) })
 }
 
+/// The Win32 `EDIT` rect inside the bottom prompt's rounded field.
+/// Matches `sidebar::field`'s top inset (`6` DIP) to center `14.5` DIP text while keeping `20` DIP height so descenders are not clipped.
+pub(super) fn prompt_field(cw: i32, ch: i32, dpi: i32) -> RECT {
+    let (_, e) = bar(cw, ch, dpi);
+    let p = |n: i32| n * dpi / 96;
+    let left = e.left + p(6);
+    let right = (e.right - p(6)).max(left);
+    let top = e.top + p(6);
+    RECT { left, top, right, bottom: (e.bottom - p(4)).max(top) }
+}
+
 pub(super) unsafe fn open_app_search(hwnd: HWND) {
     unsafe {
         let mut rc: RECT = std::mem::zeroed();
@@ -28,6 +39,43 @@ pub(super) unsafe fn open_app_search(hwnd: HWND) {
 }
 
 pub(super) static EDIT_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+thread_local! {
+    static SETTING_APP_SEARCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct SearchGuard(bool);
+impl Drop for SearchGuard {
+    fn drop(&mut self) { SETTING_APP_SEARCH.set(self.0); }
+}
+
+pub(crate) fn setting_app_search() -> bool { SETTING_APP_SEARCH.get() }
+
+/// Updates the Apps search box text without triggering a user-edit `EN_CHANGE` cycle.
+pub(crate) unsafe fn set_app_search_text(hwnd: HWND, text: &str) {
+    unsafe {
+        let ed = GetDlgItem(hwnd, APP_SEARCH);
+        if ed.is_null() { return; }
+        let _guard = SearchGuard(SETTING_APP_SEARCH.replace(true));
+        SetWindowTextW(ed, wide(text).as_ptr());
+        let n = text.encode_utf16().count();
+        SendMessageW(ed, EM_SETSEL, n, n as isize);
+    }
+}
+
+/// Pre-fills the Installed apps search box from a CLI or reopen request and refreshes the page.
+pub(crate) unsafe fn apply_app_query(hwnd: HWND, query: &str) {
+    let q = normalize_app_query(query);
+    if q.is_empty() { return; }
+    APP.with_borrow_mut(|a| {
+        filter_apps(a, &q);
+        a.app_query_auto = true;
+    });
+    unsafe {
+        set_app_search_text(hwnd, &q);
+        refresh_page(hwnd);
+    }
+}
 
 /// Ctrl without Alt: AltGr is Ctrl+Alt and types letters.
 fn ctrl() -> bool { unsafe { GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_MENU as i32) >= 0 } }
@@ -79,7 +127,7 @@ pub(crate) unsafe fn place_edits(hwnd: HWND, dpi: i32) {
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
             if ed != 0 {
-                let e = bar(rc.right, rc.bottom, dpi).1;
+                let e = prompt_field(rc.right, rc.bottom, dpi);
                 MoveWindow(ed as HWND, e.left, e.top, e.right - e.left, e.bottom - e.top, 1);
             }
             if !search.is_null() {
@@ -106,5 +154,25 @@ fn ctrl_a_selects_the_custom_dns_text() {
         let text = edit_text(h as isize);
         close_prompt(HWND_MESSAGE);
         assert_eq!(text, "9");
+    }
+}
+
+#[test]
+fn prompt_field_is_vertically_centered_inside_the_prompt_box_at_every_dpi() {
+    for dpi in [96, 120, 144, 192] {
+        let p = |n: i32| n * dpi / 96;
+        let (cw, ch) = (1010 * dpi / 96, 720 * dpi / 96);
+        let (_, outer) = bar(cw, ch, dpi);
+        let inner = prompt_field(cw, ch, dpi);
+        let sidebar_top_inset = sidebar::field(dpi).top - p(sidebar::SEARCH.0);
+        assert_eq!(inner.top - outer.top, sidebar_top_inset);
+        assert_eq!(inner.left - outer.left, p(6));
+        assert_eq!(outer.right - inner.right, p(6));
+        assert!(inner.bottom - inner.top >= p(20));
+        assert!(inner.bottom < outer.bottom);
+        for (narrow_w, narrow_h) in [(0, 0), (20, 20)] {
+            let clamped = prompt_field(narrow_w, narrow_h, dpi);
+            assert!(clamped.right >= clamped.left && clamped.bottom >= clamped.top);
+        }
     }
 }

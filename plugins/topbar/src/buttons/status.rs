@@ -10,7 +10,7 @@ pub(crate) unsafe fn win_meta(w: HWND) -> (String, HICON) {
     let aumid = match win_aumid(w) {
         id if !id.is_empty() => id,
         id if is_app_frame(&exe_of(w)) => store_frame_aumid(w, "").map_or(id, |s| s.to_lowercase()),
-        id => id,
+        _ => proxy_aumid(w, pid),
     };
     let v = (aumid.clone(), win_icon(w, &aumid));
     META.with_borrow_mut(|m| {
@@ -55,9 +55,10 @@ pub(crate) fn should_poll_volume(tick: u32, hidden: bool, fly_open: bool, island
     tick == 0 || ((!hidden || fly_open || island_alert) && tick.is_multiple_of(3))
 }
 
-/// Whether this 1 s status tick should poll Wi-Fi/network state (always at startup, every 6 s while visible/active).
-pub(crate) fn should_poll_wifi(tick: u32, hidden: bool, fly_open: bool) -> bool {
-    tick == 0 || ((!hidden || fly_open) && tick.is_multiple_of(6))
+/// Whether this 1 s status tick should poll Wi-Fi/network state (always at startup, every 6 s while the icon or a panel
+/// needs it, and at once when one of them comes back).
+pub(crate) fn should_poll_wifi(tick: u32, needed: bool, was_needed: bool) -> bool {
+    tick == 0 || (needed && (!was_needed || tick.is_multiple_of(6)))
 }
 
 /// Whether this 1 s status tick should query the power overlay scheme (only on battery-equipped machines, every 5 s).
@@ -103,26 +104,21 @@ pub(crate) unsafe fn refresh_battery(poll_overlay: bool) {
     }
 }
 
-/// Pure gating: WinRust pops app notifications unless Explorer owns native toast banners
-/// (visible taskbar, or hidden taskbar while Explorer itself is the Windows shell) or the user turned toasts off.
-pub(crate) fn should_pop_toasts(tray_present: bool, tray_visible: bool, explorer_shell: bool, no_toasts: bool) -> bool {
-    !no_toasts && !(tray_visible || (tray_present && explorer_shell))
-}
-
-/// Pure gating: poll WinRT notifications (and run the DB watcher) whenever WinRust pops banners or Oxid's bell is on.
-pub(crate) fn should_poll_notifs(pop: bool, mac_bell: bool) -> bool {
-    pop || mac_bell
-}
-
 /// Everything polled once a second: battery, volume, wifi, explorer, dead tray icons.
 pub(crate) fn refresh_status() {
     let n = TICK.get();
     TICK.set(n + 1);
+    // The TaskBar folder can change outside the bar (Explorer pinning, scripts, installers): reload the
+    // pins when it does, instead of leaving the buttons stale until the next start of the bar.
+    if n.is_multiple_of(5) {
+        pins::rescan_if_changed();
+    }
     if !quiet::on() {
         rem::check(); // a reminder that fell due pops up; with "Do not disturb" on it waits
     }
     devbat::start();
     unsafe {
+        watch_icons(n); // a program updated in place shows its new icon
         shelf::update(); // the notch's clock and apps
         second::notches();
         shelf::retop();
@@ -137,10 +133,21 @@ pub(crate) fn refresh_status() {
         // asked again only for a new shell window: it walks the process list
         thread_local!(static SHELL: Cell<usize> = const { Cell::new(usize::MAX) });
         let shell = GetShellWindow() as usize;
-        if SHELL.replace(shell) != shell {
+        let shell_changed = SHELL.replace(shell) != shell;
+        if shell_changed {
             SHELL_EXPLORER.store(winrust_common::settings::explorer_shell(), Relaxed);
         }
+        let toasts = toast_mode_from_opt(opt(Opt::NoToasts));
+        if should_poll_native_toast_host(toasts, n, shell_changed, NATIVE_TOAST_HOST.load(Relaxed)) {
+            NATIVE_TOAST_HOST.store(i8::from(detect_native_toast_host()), Relaxed);
+        } else if toasts != ToastMode::Auto {
+            NATIVE_TOAST_HOST.store(-1, Relaxed);
+        }
+        if n.is_multiple_of(10) {
+            refresh_rtaskmgr_installed();
+        }
         let shell_exp = SHELL_EXPLORER.load(Relaxed);
+        let native_host = NATIVE_TOAST_HOST.load(Relaxed) == 1;
         let was_up = EXPLORER_UP.swap(up, Relaxed);
         if was_up && !up {
             place(BAR.load(Relaxed) as HWND); // Explorer (started for Settings) is gone and took the reserved strip with it
@@ -150,11 +157,11 @@ pub(crate) fn refresh_status() {
         } else if !was_up && up {
             hide_taskbar_if_shown();
         }
-        let pop = should_pop_toasts(up, tray_vis, shell_exp, opt(Opt::NoToasts) != 0);
+        let pop = should_pop_toasts(up, tray_vis, shell_exp, native_host, toasts);
         let mac_bell = mac_dock() && i18n::style::glass_cfg().bell;
         notif::set_pop_allowed(pop);
         if should_poll_notifs(pop, mac_bell) {
-            notif_watch::ensure_started();
+            crate::notif::watch::ensure_started();
             if n % 4 == 1 {
                 notif::poll(pop);
             }
@@ -164,7 +171,12 @@ pub(crate) fn refresh_status() {
         if announce_due(n, TAPPS.with_borrow(|t| t.len())) {
             announce();
         }
-        if should_poll_wifi(n, opt(Opt::NoNet) != 0, fly_open) { read_wifi() } else { show_wifi() }
+        thread_local!(static NET_NEEDED: Cell<bool> = const { Cell::new(false) });
+        let net_needed = opt(Opt::NoNet) == 0 || fly_open;
+        if should_poll_wifi(n, net_needed, NET_NEEDED.replace(net_needed)) { read_wifi() } else { show_wifi() }
+        if !net_needed {
+            rest_probe(); // at every tick: a reading that was still on its way may have asked for it again
+        }
         refresh_discord();
     }
     unsafe {
@@ -174,7 +186,7 @@ pub(crate) fn refresh_status() {
             t.retain(|x| {
                 let alive = IsWindow(x.hwnd) != 0;
                 if !alive {
-                    DestroyIcon(x.icon);
+                    tray::free_icon(x.icon);
                 }
                 alive
             });
@@ -266,7 +278,7 @@ pub(crate) fn prune_eject_icons() {
             let n = t.len();
             t.retain(|x| {
                 if is_hotplug_window(x.hwnd) {
-                    DestroyIcon(x.icon);
+                    tray::free_icon(x.icon);
                     false
                 } else {
                     true
@@ -320,12 +332,13 @@ mod tests {
         assert!(!should_poll_volume(2, false, false, false));
         assert!(should_poll_volume(6, false, false, false));
 
-        // Wi-Fi: tick 0 seeds state; polls every 6 s when visible or flyout open, skipped when hidden & idle.
-        assert!(should_poll_wifi(0, true, false));
-        assert!(!should_poll_wifi(6, true, false));
+        // Wi-Fi: tick 0 seeds state; polls every 6 s while needed (and at once when that begins), skipped when hidden & idle.
+        assert!(should_poll_wifi(0, false, false));
+        assert!(!should_poll_wifi(6, false, false));
+        assert!(!should_poll_wifi(6, false, true));
         assert!(should_poll_wifi(6, true, true));
-        assert!(should_poll_wifi(6, false, false));
-        assert!(!should_poll_wifi(3, false, false));
+        assert!(!should_poll_wifi(3, true, true));
+        assert!(should_poll_wifi(3, true, false));
 
         // Power overlay: skipped on desktops without a battery or when OS battery saver is already active.
         assert!(!should_poll_power_overlay(0, false, false));
@@ -346,21 +359,4 @@ mod tests {
         assert_eq!(power_broadcast_action(0x8013), PowerAction::None); // PBT_POWERSETTINGCHANGE
     }
 
-    #[test]
-    fn notification_gating_distinguishes_hidden_and_shell_explorer_taskbars() {
-        // Explorer absent (rs-shell): WinRust pops and polls.
-        assert!(should_pop_toasts(false, false, false, false));
-        assert!(should_poll_notifs(true, false));
-        // Explorer launched temporarily as helper (hidden tray, non-shell): WinRust still pops.
-        assert!(should_pop_toasts(true, false, false, false));
-        // Explorer visible OR acting as Windows shell (even with hidden tray): avoid duplicate banners.
-        assert!(!should_pop_toasts(true, true, false, false));
-        assert!(!should_pop_toasts(true, true, true, false));
-        assert!(!should_pop_toasts(true, false, true, false));
-        assert!(!should_poll_notifs(false, false));
-        assert!(should_poll_notifs(false, true)); // Oxid bell still counts
-        // Opt::NoToasts suppresses pops regardless of Explorer state.
-        assert!(!should_pop_toasts(false, false, false, true));
-        assert!(!should_pop_toasts(true, false, false, true));
-    }
 }

@@ -203,20 +203,17 @@ pub(crate) unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         BELL => mac::bell_x(l) + mac::bell_w() / 2,
         SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         CLOCK => (l.clock.0 + l.clock.1) / 2,
-        SHOWDESK if win7() && !vert() => l.showdesk_x + sc(showdesk_w() / 2),
+        SHOWDESK if showdesk_strip() => l.showdesk_x + sc(showdesk_w() / 2),
         SHOWDESK => l.showdesk_x + sc(3),
         POW_R | POW_S | POW_H | KEYB => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
         CPU_METER => l.wid.0 + widgets::meter_width() / 2,
-        LANG => l.sys.0 + sc(lang_slot()) / 2,
-        WIFI_I => l.sys.0 + sc(lang_slot()) + sc(net_slot()) / 2,
-        VOL_I => l.sys.0 + sc(lang_slot()) + sc(net_slot()) + sc(vol_slot()) / 2,
-        BAT_I => l.sys.0 + sc(lang_slot()) + sc(net_slot()) + sc(vol_slot()) + sc(bat_slot()) / 2,
+        LANG | WIFI_I | VOL_I | BAT_I => l.sys.0 + system_center(h),
         DEV_I if mac_dock() => {
             let st = mac::status().0;
             l.sys.0 + (st.dev_cut + st.w) / 2
         }
         DEV_I => l.sys.1 - sc(tray_grid::metrics().end + dev_slot() * devbat::list().len() as i32) / 2,
-        t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP - i32::from(!tray::chevron_shown())).max(0) * sc(24) + sc(12),
+        t if (TAPP..TAPP + 100).contains(&t) => tray::tip_center(l.apps.0, t),
         i => l.btn_pos(i) + l.btn_width(i) / 2,
     }
 }
@@ -224,19 +221,18 @@ pub(crate) unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
 pub(crate) unsafe fn bar_layout(hwnd: HWND) -> Layout {
     let mut r: RECT = zeroed();
     GetClientRect(hwnd, &mut r);
-    layout(if vert() { r.bottom } else { r.right })
+    client_layout(r)
 }
 
 /// Registers the bar as an appbar with explorer (again after explorer restarts: its list starts empty).
 pub(crate) unsafe fn appbar_new(hwnd: HWND) {
     OWN_APPBAR.store(hwnd as isize, Relaxed); // before ABM_NEW: without Explorer the message loops back before BAR is stored
-    let mut ab: APPBARDATA = zeroed();
-    ab.cbSize = size_of::<APPBARDATA>() as u32;
-    ab.hWnd = hwnd;
-    ab.uCallbackMessage = CALLBACK;
-    SHAppBarMessage(ABM_NEW, &mut ab);
+    if !placement::explorer_appbar::enabled() {
+        let mut ab = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: hwnd, uCallbackMessage: CALLBACK, ..zeroed() };
+        SHAppBarMessage(ABM_NEW, &mut ab);
+    }
     LAST_APPBAR.set((u32::MAX, 0, 0, 0, 0));
-    EXP_TRAY.set(tray()[0]);
+    taskbar::note_explorer(tray()[0]);
     watch_explorer(hwnd, EXP_TRAY.get());
 }
 
@@ -248,6 +244,12 @@ pub(crate) fn attention_mode() -> attention::Mode {
 
 pub(crate) fn flash_phase() -> bool { attention_mode().lit(FLASH_ON.get()) }
 
+/// Keep the bar up through both phases of a blink, only where the flashing button is shown.
+pub(crate) fn attention_on_bar(mon: isize) -> bool {
+    FLASH.with_borrow(|f| !f.is_empty()) && attention_mode() != attention::Mode::Off
+        && BTNS.with_borrow(|buttons| buttons.iter().any(|b| b.mon == mon && !b.wins.is_empty() && flashing_in(&b.wins)))
+}
+
 pub(crate) fn blink_pending() -> bool {
     attention_mode().needs_timer(FLASH.with_borrow(|f| !f.is_empty()))
 }
@@ -257,18 +259,22 @@ pub(crate) unsafe fn redraw_attention(hwnd: HWND) {
     second::invalidate();
     let fly = TRAYFLY.get();
     if !fly.is_null() { InvalidateRect(fly, null(), 0); }
+    let pv = thumbs::PVWND.get();
+    if !pv.is_null() && IsWindowVisible(pv) != 0 { InvalidateRect(pv, null(), 0); }
 }
 
 pub(crate) unsafe fn sync_attention(hwnd: HWND) {
     FLASH_ON.set(true);
-    if blink_pending() {
-        SetTimer(hwnd, FLASH_TIMER, 500, None);
+    let blink = blink_pending();
+    let classic = crate::paint::win10::enabled();
+    let next = crate::paint::win10::sync_pulses(now_ms(), classic && blink);
+    if let Some(ms) = if classic { next } else { blink.then_some(500) } {
+        SetTimer(hwnd, FLASH_TIMER, ms, None);
     } else {
         KillTimer(hwnd, FLASH_TIMER);
     }
     redraw_attention(hwnd);
 }
-
 
 /// PID of a window; 0 when it is gone.
 pub(crate) unsafe fn pid_of(w: HWND) -> u32 {
@@ -282,8 +288,13 @@ pub(crate) unsafe fn pid_of(w: HWND) -> u32 {
 /// FlashWindowEx is hidden (closed to the tray), so it is not in the bar's window list, but the
 /// chat windows the app keeps open are (#129).
 pub(crate) fn flashing_in(wins: &[HWND]) -> bool {
+    flashing_where(wins, |_| true)
+}
+
+pub(crate) fn flashing_where(wins: &[HWND], lit: impl Fn(HWND) -> bool) -> bool {
     FLASH.with_borrow(|f| {
         f.iter().any(|&w| {
+            if !lit(w) { return false; }
             wins.contains(&w) || {
                 let pw = unsafe { pid_of(w) };
                 pw != 0 && wins.iter().any(|&x| unsafe { pid_of(x) } == pw)
