@@ -1,5 +1,5 @@
-use super::{num::Num, units::Units};
-use winrust_common::t;
+use super::{num::{Num, exponent, literal}, ui::Mode, units::Units};
+use winrust_common::tr;
 
 pub(super) const FUNCS: [&str; 10] = ["sqrt", "asin", "acos", "atan", "sin", "cos", "tan", "abs", "log", "ln"];
 pub(super) const WORDS: [&str; 6] = ["exp", "pi", "xor", "and", "or", "e"];
@@ -198,12 +198,9 @@ impl Parser {
                 return u64::from_str_radix(&self.s[start..self.i].iter().collect::<String>(), radix).ok().map(|v| i128::from(v).into());
             }
         }
-        let start = self.i;
-        while self.s.get(self.i).is_some_and(|c| c.is_ascii_digit() || *c == '.') {
-            self.i += 1;
-        }
-        let s: String = self.s[start..self.i].iter().collect();
-        s.parse::<i128>().map(Num::from).ok().or_else(|| s.parse::<f64>().map(Num::from).ok())
+        let (v, n) = literal(&self.s[self.i..])?;
+        self.i += n;
+        Some(v)
     }
 }
 
@@ -215,14 +212,14 @@ pub(super) fn round(v: f64) -> f64 {
 /// Rust Search already accepts these; do not lose an operand or operator when cleaning the calculator field.
 pub(super) fn math_width(c: char) -> char {
     match c {
-        '０'..='９' | '＋' | '－' | '＊' | '／' | '（' | '）' | '，' | '．' | '％' | '＾' | '！' | '＆' | '｜' | '～' | '＜' | '＞' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        '０'..='９' | '＋' | '－' | '＊' | '／' | '（' | '）' | '，' | '．' | '％' | '＾' | '！' | '＆' | '｜' | '～' | '＜' | '＞' | 'Ｅ' | 'ｅ' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
         '。' => '.',
         _ => c,
     }
 }
 
-/// What may stand in the field: digits, operators, the words the buttons write and, for programmers, hex literals.
-pub fn clean(s: &str, programmer: bool) -> String {
+/// What may stand in the field: digits, operators, the words the buttons write and, for programmers, hex literals. The E of 1.5E+10 is always a capital.
+pub(super) fn clean(s: &str, mode: Mode) -> String {
     let mut out = String::new();
     let mut run = String::new();
     let flush = |run: &mut String, out: &mut String| {
@@ -235,20 +232,24 @@ pub fn clean(s: &str, programmer: bool) -> String {
                 rest = &rest[w.len()..];
                 continue;
             }
-            if programmer && "abcdefxoABCDEF".contains(first) {
+            if mode == Mode::Programmer && "abcdefxoABCDEF".contains(first) {
                 out.push(first.to_ascii_lowercase());
             }
             rest = &rest[first.len_utf8()..];
         }
         run.clear();
     };
-    for c in s.chars().map(math_width) {
-        if c.is_ascii_alphabetic() {
+    let s: Vec<char> = s.chars().map(math_width).collect();
+    for (i, &c) in s.iter().enumerate() {
+        let exponent = exponent(&s, i, mode == Mode::Scientific);
+        if c.is_ascii_alphabetic() && !exponent {
             run.push(c);
             continue;
         }
         flush(&mut run, &mut out);
-        if c.is_ascii_digit() || " .,+-*/^%()!&|~<>√×÷−π".contains(c) {
+        if exponent {
+            out.push('E');
+        } else if c.is_ascii_digit() || " .,+-*/^%()!&|~<>√×÷−π".contains(c) {
             out.push(c);
         }
     }
@@ -259,12 +260,12 @@ pub fn clean(s: &str, programmer: bool) -> String {
 /// The categories with their units. Temperature is handled apart.
 pub(super) fn categories() -> Vec<(&'static str, Units)> {
     let first: [(&'static str, Units); 6] = [
-        (t!("Длина", "Length", ar: "الطول", ja: "長さ", pt: "Comprimento", zh: "长度", cs: "Délka", ko: "길이", tw: "長度", uk: "Довжина", es: "Longitud", fr: "Longueur", de: "Länge", tr: "Uzunluk", pl: "Długość"), &[("mm", 0.001), ("cm", 0.01), ("m", 1.0), ("km", 1000.0), ("in", 0.0254), ("ft", 0.3048), ("yd", 0.9144), ("mi", 1609.344)]),
-        (t!("Масса", "Mass", ar: "الكتلة", ja: "質量", pt: "Massa", zh: "质量", cs: "Hmotnost", ko: "질량", tw: "質量", uk: "Маса", es: "Masa", fr: "Masse", de: "Masse", tr: "Kütle", pl: "Masa"), &[("g", 0.001), ("kg", 1.0), ("t", 1000.0), ("oz", 0.028349523125), ("lb", 0.45359237)]),
-        (t!("Данные", "Data", ar: "البيانات", ja: "データ", pt: "Dados", zh: "数据", cs: "Data", ar: "البيانات", ko: "데이터", tw: "資料", uk: "Дані", es: "Datos", fr: "Données", de: "Daten", tr: "Veri", pl: "Dane"), &[("bit", 0.125), ("B", 1.0), ("KB", 1024.0), ("MB", 1048576.0), ("GB", 1073741824.0), ("TB", 1099511627776.0)]),
-        (t!("Скорость", "Speed", ar: "السرعة", ja: "速度", pt: "Velocidade", zh: "速度", cs: "Rychlost", ko: "속도", tw: "速度", uk: "Швидкість", es: "Velocidad", fr: "Vitesse", de: "Geschwindigkeit", tr: "Hız", pl: "Prędkość"), &[("m/s", 1.0), ("km/h", 1.0 / 3.6), ("mph", 0.44704), ("knot", 1852.0 / 3600.0)]),
-        (t!("Площадь", "Area", ar: "المساحة", ja: "面積", pt: "Área", zh: "面积", cs: "Plocha", ko: "넓이", tw: "面積", uk: "Площа", es: "Área", fr: "Surface", de: "Fläche", tr: "Alan", pl: "Powierzchnia"), &[("cm²", 0.0001), ("m²", 1.0), ("ha", 10000.0), ("km²", 1e6), ("ft²", 0.09290304), ("acre", 4046.8564224)]),
-        (t!("Температура", "Temperature", ar: "درجة الحرارة", ja: "温度", pt: "Temperatura", zh: "温度", cs: "Teplota", ko: "온도", tw: "溫度", uk: "Температура", es: "Temperatura", fr: "Température", de: "Temperatur", tr: "Sıcaklık", pl: "Temperatura"), &[("°C", 0.0), ("°F", 1.0), ("K", 2.0)]),
+        (tr!("wintools.length"), &[("mm", 0.001), ("cm", 0.01), ("m", 1.0), ("km", 1000.0), ("in", 0.0254), ("ft", 0.3048), ("yd", 0.9144), ("mi", 1609.344)]),
+        (tr!("wintools.mass"), &[("g", 0.001), ("kg", 1.0), ("t", 1000.0), ("oz", 0.028349523125), ("lb", 0.45359237)]),
+        (tr!("wintools.data"), &[("bit", 0.125), ("B", 1.0), ("KB", 1024.0), ("MB", 1048576.0), ("GB", 1073741824.0), ("TB", 1099511627776.0)]),
+        (tr!("wintools.speed"), &[("m/s", 1.0), ("km/h", 1.0 / 3.6), ("mph", 0.44704), ("knot", 1852.0 / 3600.0)]),
+        (tr!("wintools.area"), &[("cm²", 0.0001), ("m²", 1.0), ("ha", 10000.0), ("km²", 1e6), ("ft²", 0.09290304), ("acre", 4046.8564224)]),
+        (tr!("wintools.temperature"), &[("°C", 0.0), ("°F", 1.0), ("K", 2.0)]),
     ];
     first.into_iter().chain(super::units::more()).collect()
 }

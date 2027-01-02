@@ -18,13 +18,60 @@ pub(super) unsafe fn clock_texts() -> (String, String) {
 
 /// `side`: without the week number, which the side bar shows on a line of its own.
 pub(super) unsafe fn clock_texts_on(side: bool) -> (String, String) {
-    let (off, h24) = clock_prefs();
-    let t = display_now();
-    let seconds = if mac() { i18n::style::glass_cfg().seconds } else { SHOW_SECONDS.get() };
-    let original = clock_texts_for(&t, 0x0400, h24.unwrap_or(off.is_some()), seconds);
+    let (t, original) = clock_inputs();
     settings::clock_format::render(&t, original, side)
 }
 
+/// The time by itself; unlike the bar labels, it never includes the date.
+pub(super) unsafe fn clock_time() -> String {
+    let (t, (time, _)) = clock_inputs();
+    settings::clock_format::render_time(&t, time)
+}
+
+unsafe fn clock_inputs() -> (SYSTEMTIME, (String, String)) {
+    let (off, h24) = clock_prefs();
+    let t = display_now();
+    let seconds = if mac() { i18n::style::glass_cfg().seconds } else { SHOW_SECONDS.get() };
+    (t, clock_texts_for(&t, 0x0400, h24.unwrap_or(off.is_some()), seconds))
+}
+
+/// Stable inputs for the horizontal clock's natural-width reservation.
+/// The date is intentionally remeasured at midnight, not reserved for every
+/// possible localized date in the year.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WidthContext {
+    pub(crate) day: [u16; 4],
+    pub(crate) h24: bool,
+    pub(crate) seconds: bool,
+    pub(crate) format: [u8; 3],
+}
+
+impl WidthContext {
+    pub(crate) fn time_first(self) -> bool { self.format[2] & 4 != 0 || self.format[2] & 8 == 0 }
+}
+
+pub(crate) unsafe fn width_context() -> WidthContext {
+    let (off, h24) = clock_prefs();
+    let t = display_now();
+    WidthContext {
+        day: [t.wYear, t.wMonth, t.wDay, t.wDayOfWeek],
+        h24: h24.unwrap_or(off.is_some()),
+        seconds: if mac() { i18n::style::glass_cfg().seconds } else { SHOW_SECONDS.get() },
+        format: settings::clock_format::width_key(),
+    }
+}
+
+/// One actual formatted label per hour, using the displayed date. This
+/// includes the locale's one/two-digit hour and morning/evening forms.
+/// Minute and second digits are reserved by the measured digit widths.
+pub(crate) unsafe fn width_samples(c: WidthContext) -> Vec<(String, String)> {
+    let mut t: SYSTEMTIME = zeroed();
+    [t.wYear, t.wMonth, t.wDay, t.wDayOfWeek] = c.day;
+    (0..24).map(|hour| {
+        t.wHour = hour;
+        settings::clock_format::render(&t, clock_texts_for(&t, 0x0400, c.h24, c.seconds), false)
+    }).collect()
+}
 /// How the user's region counts weeks (Windows' regional format). Monday and four days, as in ISO 8601, when Windows does not say.
 pub(super) fn week_rule() -> week::Rule {
     let read = |what: u32, max: i32| {
@@ -58,7 +105,7 @@ thread_local! {
     static CLOCK_DATE: RefCell<Option<((u32, u16, u16, u16), String)>> = const { RefCell::new(None) };
 }
 
-pub(super) fn clear_clock_date() { CLOCK_DATE.with_borrow_mut(|last| *last = None); }
+pub(super) fn clear_clock_date() { CLOCK_DATE.with_borrow_mut(|last| *last = None); second::clock_width::forget(); }
 
 /// Time and date of a SYSTEMTIME; `h24` formats the time as HH:mm, whatever the locale's short time looks like.
 /// `secs` adds the seconds for either bar style.
@@ -130,6 +177,7 @@ pub(super) fn clock_offset_of(s: &str) -> Option<i32> {
 /// Invalidates the cached clock preferences so `clock_prefs()` re-reads immediately on settings/style changes.
 pub(super) fn clear_clock_prefs() {
     CLOCK_CFG.with(|c| c.set((u64::MAX, c.get().1)));
+    second::clock_width::forget();
 }
 
 /// (fixed UTC offset in hours, forced 24-hour setting), re-read at most every 10 s (or on WM_SETTINGCHANGE/style reload).
@@ -226,9 +274,8 @@ pub(super) unsafe fn refresh_discord() {
         BTNS.with_borrow(|b| for &w in b.iter().flat_map(|b| &b.wins) {
             if discord::is_discord(&exe_of(w)) {
                 let title = win_title(w);
-                if title.starts_with('(') {
-                    if let Some(n) = discord::title_count(&title).filter(|&n| n > 0) { now.push((w, n)); }
-                }
+                if title.starts_with('(')
+                    && let Some(n) = discord::title_count(&title).filter(|&n| n > 0) { now.push((w, n)); }
             }
         });
     }

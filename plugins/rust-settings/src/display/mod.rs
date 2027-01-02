@@ -11,6 +11,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 mod arrange;
 mod config;
 mod dpi;
+mod plan;
 mod refresh;
 
 pub use arrange::{Mon, layout, move_monitor, snap};
@@ -57,9 +58,8 @@ pub(super) fn selected() -> Option<(Name, bool)> {
     a.into_iter().nth(SEL.get() % n.max(1))
 }
 
-/// Name for the Win32 calls: None (= the main display) for the main one, so a single-display PC behaves exactly as before.
 fn dev() -> Option<Name> {
-    selected().filter(|s| !s.1).map(|s| s.0)
+    plan::target_name(selected())
 }
 
 fn dev_ptr(n: &Option<Name>) -> *const u16 {
@@ -76,7 +76,7 @@ pub fn monitor_info() -> Option<(usize, usize, String, bool)> {
     let (name, primary) = selected()?;
     let label = selected_path().and_then(|p| friendly_name(&p)).unwrap_or_default();
     // no EDID name (a laptop's own panel often has none): a plain name instead of "\\.\DISPLAY1"
-    let fallback = || if primary && total == 1 { winrust_common::t!("Встроенный экран", "Built-in display", ar: "الشاشة المدمجة", ja: "内蔵ディスプレイ", pt: "Tela integrada", zh: "内置显示器", es: "Pantalla integrada", de: "Integrierter Bildschirm", fr: "Écran intégré", tr: "Yerleşik ekran", tw: "內建顯示器", uk: "Вбудований екран", pl: "Wbudowany ekran").to_string() } else { winrust_common::tf!("Дисплей {}", "Display {}", ar: "الشاشة {}", ja: "ディスプレイ {}", pt: "Tela {}", zh: "显示器 {}", es: "Pantalla {}", de: "Bildschirm {}", fr: "Écran {}", tr: "Ekran {}", tw: "顯示器 {}", uk: "Дисплей {}", pl: "Ekran {}", name_text(&name).trim_start_matches(r"\\.\DISPLAY")) };
+    let fallback = || if primary && total == 1 { winrust_common::tr!("rust_settings.built_in_display").to_string() } else { winrust_common::trf!("rust_settings.display_2", name_text(&name).trim_start_matches(r"\\.\DISPLAY")) };
     Some((SEL.get() % total.max(1) + 1, total, if label.is_empty() { fallback() } else { label }, primary))
 }
 
@@ -94,6 +94,32 @@ pub fn monitor_names() -> Vec<String> {
 /// The monitor device path of the selected display (see `winrust_common::bar_displays`); None for the main display.
 pub fn selected_key() -> Option<String> {
     selected().filter(|s| !s.1).and_then(|s| winrust_common::bar_displays::monitor_key(&s.0))
+}
+
+/// The display that hosts topbar's main bar: the "Bar's monitor" choice (`stored` from
+/// %APPDATA%\topbar-bar-monitor.txt, a GDI name like `\\.\DISPLAY2`) when that display is attached,
+/// else the Windows main display. The same fallback topbar uses (plugins/topbar/src/barmon.rs).
+pub fn bar_host_name(stored: &str, attached: &[(Name, bool)]) -> Option<Name> {
+    let want = stored.trim();
+    if !want.is_empty()
+        && let Some((n, _)) = attached.iter().find(|(n, _)| name_text(n) == want)
+    {
+        return Some(*n);
+    }
+    attached.iter().find(|(_, primary)| *primary).or_else(|| attached.first()).map(|(n, _)| *n)
+}
+
+/// The "Bar's monitor" choice, or "" when there is none.
+fn stored_bar_monitor() -> String {
+    std::env::var_os("APPDATA")
+        .and_then(|a| std::fs::read_to_string(std::path::PathBuf::from(a).join("topbar-bar-monitor.txt")).ok())
+        .unwrap_or_default()
+}
+
+/// True when the selected display hosts topbar's main bar: that display keeps its bar even when "A bar on
+/// every monitor" is off, so the taskbar switch on this page cannot change anything there.
+pub fn selected_hosts_bar() -> bool {
+    matches!((selected(), bar_host_name(&stored_bar_monitor(), &attached())), (Some((n, _)), Some(h)) if n == h)
 }
 
 /// Index of the display the rows act on.
@@ -123,7 +149,7 @@ fn current_dm() -> Option<DEVMODEW> {
 
 pub fn current() -> Option<Mode> {
     let sel = selected();
-    let dev = sel.filter(|s| !s.1).map(|s| s.0);
+    let dev = plan::target_name(sel);
     let mut d = blank();
     if unsafe { EnumDisplaySettingsW(dev_ptr(&dev), ENUM_CURRENT_SETTINGS, &mut d) } == 0 {
         return None;
@@ -204,13 +230,35 @@ pub fn set_orientation(o: u32, save: bool) -> bool {
     change(&d, save)
 }
 
-/// The test run refuses a mode the driver cannot set before anything on the screen changes.
+/// The saved mode of `dev` (ENUM_REGISTRY_SETTINGS) in a DEVMODE shaped like `d`, for staging back over a staged
+/// keep whose commit failed (the current mode is the preview being kept, not the saved one, so it cannot serve).
+fn previous_dm(d: &DEVMODEW, dev: &Option<Name>) -> Option<DEVMODEW> {
+    let mut r = blank();
+    (unsafe { EnumDisplaySettingsW(dev_ptr(dev), ENUM_REGISTRY_SETTINGS, &mut r) } != 0).then(|| {
+        let mut p = *d;
+        (p.dmPelsWidth, p.dmPelsHeight, p.dmDisplayFrequency) = (r.dmPelsWidth, r.dmPelsHeight, r.dmDisplayFrequency);
+        p.Anonymous1.Anonymous2.dmDisplayOrientation = unsafe { r.Anonymous1.Anonymous2.dmDisplayOrientation };
+        p
+    })
+}
+
+/// The test run refuses a mode the driver cannot set before anything on the screen changes. The call sequence
+/// itself (plan, staged keep, rollback) lives in `plan::run`.
 fn change(d: &DEVMODEW, save: bool) -> bool {
-    let name = dev_ptr(&dev());
-    unsafe {
-        ChangeDisplaySettingsExW(name, d, null_mut(), CDS_TEST, null()) == DISP_CHANGE_SUCCESSFUL
-            && ChangeDisplaySettingsExW(name, d, null_mut(), if save { CDS_UPDATEREGISTRY } else { CDS_FULLSCREEN }, null()) == DISP_CHANGE_SUCCESSFUL
-    }
+    let dev = dev();
+    let name = dev_ptr(&dev);
+    let p = plan::plan(save, dev.is_some());
+    let prev = (p == plan::Plan::StagedKeep).then(|| previous_dm(d, &dev)).flatten();
+    plan::run(p, |step| {
+        let call = |device, mode, flags| unsafe { ChangeDisplaySettingsExW(device, mode, null_mut(), flags, null()) == DISP_CHANGE_SUCCESSFUL };
+        match step {
+            plan::Step::Test => call(name, d, CDS_TEST),
+            plan::Step::Apply(flags) => call(name, d, flags),
+            plan::Step::Stage => call(name, d, plan::STAGE_FLAGS),
+            plan::Step::Commit | plan::Step::RollbackCommit => call(null(), null(), 0),
+            plan::Step::RollbackStage => prev.is_some_and(|prev| call(name, &prev, plan::STAGE_FLAGS)),
+        }
+    })
 }
 
 /// `save` = false: temporary; true: written to the registry (keeps after a restart; also confirms a screen-mode change).
@@ -280,6 +328,30 @@ pub fn make_primary() -> bool {
 mod tests {
     use super::*;
     use super::config::percent;
+
+    fn name(s: &str) -> Name {
+        let mut n: Name = [0; 32];
+        for (i, c) in s.encode_utf16().take(31).enumerate() {
+            n[i] = c;
+        }
+        n
+    }
+
+    #[test]
+    fn the_bar_hosts_the_chosen_display_else_the_main_one() {
+        let a = name(r"\\.\DISPLAY1");
+        let b = name(r"\\.\DISPLAY2");
+        let attached = [(a, false), (b, true)];
+        // no choice, an empty one, or a display that is gone: the Windows main display
+        assert_eq!(bar_host_name("", &attached), Some(b));
+        assert_eq!(bar_host_name(r"\\.\DISPLAY9", &attached), Some(b));
+        // a chosen display keeps the bar even when it is not the main one
+        assert_eq!(bar_host_name(r"\\.\DISPLAY1", &attached), Some(a));
+        assert_eq!(bar_host_name(r"  \\.\DISPLAY1  ", &attached), Some(a)); // the stored choice is trimmed
+        // no main flag at all: the first display
+        assert_eq!(bar_host_name("", &[(a, false), (b, false)]), Some(a));
+        assert_eq!(bar_host_name("", &[]), None);
+    }
 
     #[test]
     fn scale_steps_are_relative_to_the_recommended_one() {

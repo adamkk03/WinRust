@@ -102,6 +102,8 @@ pub struct DiskState {
     pub rd: f64,
     pub wr: f64,
     pub ms: f32,
+    pub queue_len: f32,
+    pub split_io: f32,
     pub s_active: VecDeque<f32>,
     pub s_rd: VecDeque<f32>, // МБ/с
     pub s_wr: VecDeque<f32>,
@@ -175,12 +177,18 @@ pub struct Data {
     pub disks: Vec<DiskState>,
     pub pools: Vec<PoolState>,
     pub(super) disk_formatted: HashMap<u32, u64>,
+    /// By disk number, only the disks that say something.
+    pub disk_health: HashMap<u32, winrust_common::storage::DriveHealth>,
     pub nics: Vec<NicState>,
     user_cache: HashMap<u32, Option<String>>,
     disk_meta: HashMap<u32, (hw::DiskInfo, u64)>,
     /// Температуру GPU читаем, пока открыта страница GPU (или всегда, если включено в параметрах):
     /// опрос драйвера может будить дискретную видеокарту ноутбука.
     pub want_gpu_temp: bool,
+    /// The Performance page is on the screen; otherwise the disks are left alone.
+    pub want_disk_temps: bool,
+    /// °C by disk number; a disk without a sensor is not in it.
+    pub disk_temps: HashMap<u32, f32>,
     /// Есть ли замер счётчиков процессоров с прошлого такта.
     pub(super) cpu_has_prev: bool,
     /// Доля времени ЦП в DPC и прерываниях (работа драйверов), % за последний такт
@@ -272,10 +280,13 @@ impl Data {
             disks: vec![],
             pools: vec![],
             disk_formatted: HashMap::new(),
+            disk_health: HashMap::new(),
             nics: vec![],
             user_cache: HashMap::new(),
             disk_meta: HashMap::new(),
             want_gpu_temp: false,
+            want_disk_temps: false,
+            disk_temps: HashMap::new(),
             cpu_has_prev: false,
             dpc_pct: 0.0,
             intr_pct: 0.0,

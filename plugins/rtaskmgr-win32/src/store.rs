@@ -1,5 +1,6 @@
 //! Настройки, правила и история в %APPDATA%\rtaskmgr (обычные текстовые файлы).
 use crate::model::order::{self, Order};
+use winrust_common::user_fs;
 use std::{collections::HashMap, fs, io::{self, Write}, path::{Path, PathBuf}};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -156,14 +157,13 @@ pub fn parse(text: &str) -> Settings {
             }
             "colw" => {
                 // «страница:ширина,ширина,...»
-                if let Some((p, ws)) = v.split_once(':') {
-                    if let Ok(p) = p.parse::<usize>() {
+                if let Some((p, ws)) = v.split_once(':')
+                    && let Ok(p) = p.parse::<usize>() {
                         let w: Vec<f64> = ws.split(',').map(|x| x.parse().ok().filter(|w| (0.0..=10_000.0).contains(w)).unwrap_or(0.0)).collect();
                         if w.iter().any(|w| *w > 0.0) {
                             s.colw.insert(p, w);
                         }
                     }
-                }
             }
             "cols" => {
                 if let Some((Ok(p), o)) = v.split_once(':').map(|(p, o)| (p.parse(), order::parse(o))) {
@@ -172,9 +172,9 @@ pub fn parse(text: &str) -> Settings {
             }
             "rule" => {
                 let p: Vec<&str> = v.split('|').collect();
-                if let [name, cpu, secs, act, hits, ref rest @ ..] = p[..] {
-                    if rest.len() <= 1 {
-                        if let (Ok(cpu), Ok(secs)) = (cpu.parse::<f32>(), secs.parse()) {
+                if let [name, cpu, secs, act, hits, ref rest @ ..] = p[..]
+                    && rest.len() <= 1
+                        && let (Ok(cpu), Ok(secs)) = (cpu.parse::<f32>(), secs.parse()) {
                             if !cpu.is_finite() || cpu < 0.0 {
                                 continue; // a rule that never holds, or always
                             }
@@ -198,8 +198,6 @@ pub fn parse(text: &str) -> Settings {
                                 enabled: rest.first().is_none_or(|v| *v == "1"),
                             });
                         }
-                    }
-                }
             }
             _ => {}
         }
@@ -216,11 +214,12 @@ pub fn load() -> Settings {
 }
 
 pub fn save(s: &Settings) {
-    let _ = replace(&dir().join("settings.ini"), &render(s));
+    let _ = user_fs::write_atomic(dir().join("settings.ini"), render(s));
 }
 
 /// The whole file or the old one: `fs::write` empties the file first, so a crash or a full disk in the middle of it would
-/// lose every setting and rule. The new text goes to a file of its own, which then takes the place of the old one.
+/// lose the list. The new text goes to a file of its own, which then takes the place of the old one. With this program's own
+/// rights: only for %ProgramData%.
 pub fn replace(path: &Path, text: &str) -> io::Result<()> {
     winrust_common::style::write_atomic_bytes(path, text.as_bytes())
 }
@@ -236,8 +235,8 @@ fn hist_path() -> PathBuf {
 }
 
 pub fn append_history(line: &str) {
-    let _ = fs::create_dir_all(dir());
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(hist_path()) {
+    let _ = user_fs::create_dir_all(dir());
+    if let Ok(mut f) = user_fs::append(hist_path()) {
         let _ = writeln!(f, "{line}");
     }
 }

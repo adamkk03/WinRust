@@ -48,7 +48,7 @@ pub(super) fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
         let rows = &a.pages.get(a.page)?.rows;
         let idx = row_at_scrolled(a, cw, x, y)?;
         let row = match rows.get(idx)? {
-            Row::Hint(inner, _) => inner.as_ref(),
+            Row::Hint(inner, _) | Row::Reveal(_, _, inner) => inner.as_ref(),
             r => r,
         };
         match row {
@@ -61,6 +61,7 @@ pub(super) fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
                 let (l, r) = track(cw, a.dpi);
                 (x >= l - p(12) && x <= r + p(12)).then_some(Act::Slide(*src, x))
             }
+            Row::Item(_, _, Cmd::BtDevice(id)) if x >= col(cw, a.dpi).1 - p(18 + SIDE_BTN + 6) => Some(Act::Cmd(Cmd::BtRemove(id.clone()))),
             Row::Item(_, _, cmd) => Some(Act::Cmd(cmd.clone())),
             Row::Arrange(_) => Some(Act::Arr(x, y)),
             Row::Styles(k) => Some(Act::Gallery(x, *k)),
@@ -76,6 +77,8 @@ pub(super) fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
             Row::BarPosition(_) => Some(Act::BarPos(x)),
             Row::PowerOrder => Some(Act::PowerPill(x)),
             Row::BarMenuItem(ci, _, first) => Some(Act::BarMenuChip(*ci, *first, x)),
+            Row::CtxMenuItem(idx, _, first, _, _) => Some(Act::CtxMenuChip(*idx, *first, x)),
+            Row::CtxMenuMore => None,
             Row::Toggle { key, name, on_when, default, .. } => {
                 let on = is_on(sys::dword(HKEY_CURRENT_USER, key, name), *on_when, *default);
                 Some(Act::Flip(key, name, if on { 1 - on_when } else { *on_when }))
@@ -86,7 +89,7 @@ pub(super) fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
             Row::Optional(cmd, ..) => Some(Act::Cmd(cmd.clone())),
             Row::Adapter(ad, _) => Some(Act::Adapter(ad.name.clone())),
             Row::Switch(_, _, op) => Some(Act::Do(*op)),
-            Row::Info(..) | Row::Progress(..) | Row::Header(_) | Row::State(..) | Row::Hint(..) => None,
+            Row::Info(..) | Row::Progress(..) | Row::Header(_) | Row::State(..) | Row::Hint(..) | Row::Reveal(..) => None,
         }
     })
 }
@@ -162,6 +165,8 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
         Op::Proxy => unsafe { open_prompt(_hwnd, Prompt::Proxy(false)) },
         Op::Pac => unsafe { open_prompt(_hwnd, Prompt::Proxy(true)) },
         Op::DnsCustom => unsafe { open_prompt(_hwnd, Prompt::Dns(net::dns::custom_prefill())) },
+        Op::IpCustom => unsafe { open_prompt(_hwnd, Prompt::Ipv4(net::ip::manual_prefill())) },
+        Op::Night => { winrust_common::night_light::toggle(ext::set_night); }
         Op::NightSchedule => unsafe { open_prompt(_hwnd, Prompt::NightSchedule) },
         Op::WinRustAutoUpdate => {
             if let Some(on) = winrust_autoupdate_on() {
@@ -173,7 +178,20 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
                 set_winrust_notify_only(!on);
             }
         }
+        Op::WinRustDevChannel => toggle_dev_channel(_hwnd),
+        Op::WinRustDevAuto => {
+            if let Some(on) = winrust_dev_auto_on() {
+                set_dev_autoupdate(!on);
+            }
+        }
+        Op::WinRustDevNotify => {
+            if let Some(on) = winrust_dev_notify_on() {
+                set_dev_notify_only(!on);
+            }
+        }
         Op::BarFlag(id) => topbar_opts::toggle_flag(id),
+        Op::ExplorerFlag(id) => explorer_opts::toggle(id),
+        Op::CtxOpt(id) => menu::custom_ui::toggle_opt(id),
         Op::Terminal => {
             use winrust_common::terminal;
             let done = if terminal::enabled() {
@@ -198,9 +216,20 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
     }
 }
 
-/// Asks the window (from any thread) to read the page again.
+/// Asks the window (from any thread) to read the page again, and the overview with it.
 pub(super) fn ping() {
     unsafe { PostMessageW(MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND, WM_REFRESH, 0, 0) };
+}
+
+/// A launch from the dock and a click in Settings should both show the first result, even on a scrolled page.
+pub(super) fn find_bluetooth() {
+    APP.with_borrow_mut(|a| (a.scroll, a.hover, a.keyed, a.found, a.armed) = (0, None, None, None, None));
+    bt::find(ping_page);
+}
+
+/// The same without the overview, for what comes many times and does not show there (a device found nearby).
+pub(super) fn ping_page() {
+    unsafe { PostMessageW(MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND, WM_REFRESH, 1, 0) };
 }
 
 /// Shows `s` in the bottom bar and reads the page again (from any thread).
@@ -217,7 +246,7 @@ mod nav;
 
 pub(super) use commands::{run_cmd, sync_ui_font_row};
 pub(super) use nav::{
-    clamp_scroll, close_subview, go_home, goes_back, fill, goto, net_arrived, refresh_page, start_drag, view_max,
+    clamp_scroll, close_subview, go_home, goes_back, fill, goto, net_arrived, poll_page, refresh_page, start_drag, view_max,
 };
 
 #[cfg(test)]

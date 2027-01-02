@@ -190,8 +190,12 @@ mod bar_tests {
             ReleaseDC(null_mut(), screen);
             let old = SelectObject(dc, bmp);
             let original_scale = SCALE.get();
+            // Check both styles independently of the saved button preference.
+            let buttons = &opt_vals()[Opt::Win10Buttons as usize];
+            let saved = buttons.load(Relaxed);
             for (size, scale, shift) in [(16, 1.0, 2), (24, 1.0, 3), (32, 1.0, 3), (48, 1.5, 4), (64, 1.0, 3), (64, 2.0, 6)] {
                 SCALE.set(scale);
+                buttons.store(0, Relaxed);
                 PatBlt(dc, 0, 0, 96, 96, BLACKNESS);
                 let x = 8 + size - size / 5 + shift;
                 let y = 8 + size / 5 - shift;
@@ -206,7 +210,13 @@ mod bar_tests {
                 assert_eq!(GetPixel(dc, x, 7), edge);
                 assert_eq!(GetPixel(dc, 8 + size + shift, y), 0);
                 assert_eq!(GetPixel(dc, x, 7 - shift), 0);
+
+                buttons.store(1, Relaxed);
+                PatBlt(dc, 0, 0, 96, 96, BLACKNESS);
+                task_icon(dc, null_mut(), 8, 8, size, true, &[]);
+                assert_eq!(GetPixel(dc, x, y), if paint::win10::enabled() { 0 } else { BAD });
             }
+            buttons.store(saved, Relaxed);
             SCALE.set(original_scale);
             SelectObject(dc, old);
             DeleteObject(bmp);
@@ -956,6 +966,48 @@ mod fullscreen_hold_tests {
     fn foreground_game_keeps_fullscreen_even_when_covered() {
         assert!(keeps_fullscreen(true, false, true, false));
         assert!(keeps_fullscreen(true, false, true, true));
+    }
+}
+
+#[cfg(test)]
+mod vcl_owner_tests {
+    use crate::*;
+
+    #[test]
+    fn untitled_owned_window_uses_owner_title_and_icon() {
+        unsafe {
+            let class = wide("STATIC");
+            let title = wide("Foxmail");
+            let owner = CreateWindowExW(0x0000_0100, class.as_ptr(), title.as_ptr(), WS_POPUP, 100, 100, 0, 0, null_mut(), null_mut(), null_mut(), null());
+            assert!(!owner.is_null());
+            let form = CreateWindowExW(0x0001_0100, class.as_ptr(), null(), WS_OVERLAPPEDWINDOW, 120, 120, 400, 300, owner, null_mut(), null_mut(), null());
+            assert!(!form.is_null());
+            ShowWindow(owner, SW_SHOWNOACTIVATE);
+            ShowWindow(form, SW_SHOWNOACTIVATE);
+
+            let mut listed = Vec::new();
+            EnumWindows(Some(apps::collect), &mut listed as *mut _ as LPARAM);
+            assert!(listed.contains(&form), "real VCL form owned by 0x0 placeholder must be listed (#4178)");
+            assert!(!listed.contains(&owner), "non-iconic 0x0 placeholder must not duplicate the form");
+            assert_eq!(win_title(form), "Foxmail", "untitled owned form falls back to its owner's title");
+
+            let ic = LoadIconW(null_mut(), IDI_APPLICATION);
+            assert!(!ic.is_null());
+            SendMessageW(owner, windows_sys::Win32::UI::WindowsAndMessaging::WM_SETICON, 1, ic as isize);
+            assert_eq!(icon_of(form), ic, "owned form without an icon falls back to its owner's icon");
+
+            let tool_title = wide("HiddenTool");
+            let tool_owner = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), tool_title.as_ptr(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), null_mut(), null());
+            assert!(!tool_owner.is_null());
+            let tool_child = CreateWindowExW(WS_EX_APPWINDOW, class.as_ptr(), null(), WS_OVERLAPPEDWINDOW, 120, 120, 200, 150, tool_owner, null_mut(), null_mut(), null());
+            assert!(!tool_child.is_null());
+            assert_ne!(win_title(tool_child), "HiddenTool", "toolwindow owner title must not leak to an owned window");
+
+            DestroyWindow(tool_child);
+            DestroyWindow(tool_owner);
+            DestroyWindow(form);
+            DestroyWindow(owner);
+        }
     }
 }
 

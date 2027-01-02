@@ -5,7 +5,7 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::keybd_event,
         WindowsAndMessaging::{
-            EnumChildWindows, EnumWindows, FindWindowExW, GA_ROOT, GetAncestor, GetClassNameW,
+            EnumChildWindows, EnumWindows, GA_ROOT, GetAncestor, GetClassNameW,
             GetDesktopWindow, GetShellWindow, GetWindow, GetWindowThreadProcessId, IsHungAppWindow,
             IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
         },
@@ -19,13 +19,13 @@ pub(super) fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-fn pid_of(h: HWND) -> u32 {
+pub(super) fn pid_of(h: HWND) -> u32 {
     let mut p = 0;
     unsafe { GetWindowThreadProcessId(h, &mut p) };
     p
 }
 
-fn shell_pid() -> Option<u32> {
+pub(super) fn shell_pid() -> Option<u32> {
     let h = unsafe { GetShellWindow() };
     (!h.is_null()).then(|| pid_of(h))
 }
@@ -45,20 +45,9 @@ pub(super) fn settings_shell() -> bool {
     explorer_shell() || shell_is("ShellAppRuntime.exe")
 }
 
-/// The shell's own taskbar comes last (the topbar has a Shell_TrayWnd of its own, so only one that belongs to the shell process counts).
+/// The shell's own taskbar (the topbar has a Shell_TrayWnd of its own, so only one owned by the real explorer.exe counts).
 pub(super) fn explorer_tray() -> bool {
-    let Some(sp) = shell_pid() else { return false };
-    let cls = w("Shell_TrayWnd");
-    let mut t = std::ptr::null_mut();
-    loop {
-        t = unsafe { FindWindowExW(std::ptr::null_mut(), t, cls.as_ptr(), std::ptr::null()) };
-        if t.is_null() {
-            return false;
-        }
-        if pid_of(t) == sp {
-            return true;
-        }
-    }
+    matches!(super::tray::find_shell_tray_wnd(), super::tray::ShellTray::Valid(_))
 }
 
 /// A Settings process's CoreWindow and the top-level frame that shows it. Older builds make the CoreWindow a top-level
@@ -95,12 +84,15 @@ fn settings_window(pid: u32) -> Option<(HWND, HWND)> {
     Some((core, frame))
 }
 
+/// Matches `topbar`'s `SYNTH_TAG` (`"WRTS"`) so topbar's keyboard hook skips our own synthetic Alt tap.
+const SYNTH_TAG: usize = 0x5752_5453;
+
 /// A fullscreen game keeps the screen: Settings opens behind it unless it is brought to the front.
 pub(super) fn raise() {
     let Some((_, frame)) = proc::pids(SETTINGS).into_iter().find_map(settings_window) else { return };
     unsafe {
-        keybd_event(0x12, 0, 0, 0); // an Alt tap lets SetForegroundWindow through
-        keybd_event(0x12, 0, 2, 0);
+        keybd_event(0x12, 0, 0, SYNTH_TAG); // an Alt tap lets SetForegroundWindow through
+        keybd_event(0x12, 0, 2, SYNTH_TAG);
         if IsIconic(frame) != 0 {
             ShowWindow(frame, 9); // SW_RESTORE, only when minimized: a maximized window stays maximized
         }

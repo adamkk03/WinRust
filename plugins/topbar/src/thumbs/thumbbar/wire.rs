@@ -2,7 +2,7 @@
 
 use super::OwnedIcon;
 use crate::*;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use windows::core::Interface;
 use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
@@ -49,7 +49,7 @@ struct Comctl32 {
 fn shlwapi() -> Option<&'static Shlwapi> {
     static API: OnceLock<Option<Shlwapi>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let lib = LoadLibraryW(wide("shlwapi.dll").as_ptr());
+        let lib = winrust_common::load_system_dll("shlwapi.dll");
         if lib.is_null() {
             return None;
         }
@@ -66,7 +66,7 @@ fn shlwapi() -> Option<&'static Shlwapi> {
 /// Without a v6 activation context, unmanifested processes resolve `comctl32.dll` to v5.82, whose
 /// `ImageList_Read` rejects the v6 (`0x0620`) image-list streams serialized by `shell32.dll`.
 unsafe fn load_comctl32_v6() -> HMODULE {
-    let shell32 = LoadLibraryW(wide("shell32.dll").as_ptr());
+    let shell32 = winrust_common::load_system_dll("shell32.dll");
     let mut act_ctx = INVALID_HANDLE_VALUE;
     let mut cookie = 0usize;
     let mut activated = false;
@@ -87,7 +87,7 @@ unsafe fn load_comctl32_v6() -> HMODULE {
             activated = ActivateActCtx(act_ctx, &mut cookie) != 0;
         }
     }
-    let lib = LoadLibraryW(wide("comctl32.dll").as_ptr());
+    let lib = winrust_common::load_system_dll("comctl32.dll");
     if activated {
         DeactivateActCtx(0, cookie);
     }
@@ -152,7 +152,7 @@ pub(super) fn imagelist_stream(block: &[u8]) -> Option<&[u8]> {
 }
 
 /// Deserializes a `comctl32` image-list stream into owned `HICON` copies and frees the temporary `HIMAGELIST`.
-pub(super) unsafe fn decode_imagelist(stream_bytes: &[u8]) -> Option<Vec<Option<Rc<OwnedIcon>>>> {
+pub(super) unsafe fn decode_imagelist(stream_bytes: &[u8]) -> Option<Vec<Option<Arc<OwnedIcon>>>> {
     let api = comctl32()?;
     let stream = windows::Win32::UI::Shell::SHCreateMemStream(Some(stream_bytes))?;
     let himl = (api.read)(stream.as_raw());

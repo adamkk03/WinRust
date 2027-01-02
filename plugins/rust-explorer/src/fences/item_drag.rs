@@ -13,8 +13,8 @@ pub(crate) unsafe fn update_marquee_move(h: HWND, i: usize, lp: LPARAM) -> bool 
     };
     let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe { GetClientRect(h, &mut rc) };
-    if let Ok(mut fences) = FENCES.lock() {
-        if let Some(f) = fences.get_mut(i) {
+    if let Ok(mut fences) = FENCES.lock()
+        && let Some(f) = fences.get_mut(i) {
             let hits = match f.sheets.get(f.active) {
                 Some(sh) => marquee_hits(sh, rc.right, current.start, current.current),
                 None => vec![],
@@ -23,7 +23,6 @@ pub(crate) unsafe fn update_marquee_move(h: HWND, i: usize, lp: LPARAM) -> bool 
             sel.items = hits;
             sel.anchor = None;
         }
-    }
     // Repaint on every move: the outline follows the pointer even while it is between or outside item cells.
     unsafe { InvalidateRect(h, ptr::null(), 0) };
     true
@@ -126,7 +125,7 @@ pub(crate) fn over_open_desktop(point: POINT) -> bool {
     }
 }
 
-/// Ends a dragged selection. Releasing outside every fence and over the open desktop removes those names from the
+/// Ends a dragged selection. Releasing on another fence or tab moves it there; outside every fence and over the open desktop removes those names from the
 /// items sheet; their files were never moved, so the desktop icons simply reappear. Anything else cancels the drag.
 pub(crate) fn finish_item_drag(h: HWND, i: usize, drop: POINT) -> bool {
     let items_sheet = FENCES.lock().ok().and_then(|f| f.get(i).and_then(|f| f.sheets.get(f.active)).map(|s| s.dir().is_none())).unwrap_or(false);
@@ -135,6 +134,7 @@ pub(crate) fn finish_item_drag(h: HWND, i: usize, drop: POINT) -> bool {
         trace(&format!("items fence{i} drag outside ignored for a folder mirror (files stay in their folder)"));
         return false;
     }
+    if move_to_fence(i, drop) { return true; }
     if over_any_fence(drop) || !over_open_desktop(drop) {
         invalidate_fence(i);
         trace(&format!("items fence{i} drag cancelled (not released on bare desktop)"));

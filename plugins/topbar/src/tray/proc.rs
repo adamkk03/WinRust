@@ -31,6 +31,13 @@ pub(crate) fn main_icon_bounds(client: RECT, along: i32) -> RECT {
     RECT { left, top, right: left + size, bottom: top + size }
 }
 
+pub(crate) fn slot_bounds(client: RECT, start: i32, slot: usize, grid: Option<Rows>) -> RECT {
+    match grid {
+        Some(g) => g.icon(start, slot, sc(tray_px())),
+        None => main_icon_bounds(client, start + sc(24) * slot as i32),
+    }
+}
+
 pub(crate) fn overflow_icon_bounds(slot: usize, cols: usize) -> RECT {
     let size = fly_px(tray_px());
     let left = fly_px(8) + (slot % cols) as i32 * fly_px(FCELL) + fly_px(19) - size / 2;
@@ -56,10 +63,9 @@ unsafe fn drawn_icon_bounds(index: usize) -> Option<RECT> {
     let slot = bar_idx().iter().position(|&i| i == index);
     let bar = BAR.load(Relaxed) as HWND;
     let main = client_bounds(bar).and_then(|client| {
-        let axis = if vert() { client.bottom } else { client.right };
-        let tray_start = layout(axis).apps.0;
-        let along = tray_start + sc(24) * slot.map_or(0, |i| tray_slot(i, chevron_shown()) as i32);
-        screen_bounds(bar, main_icon_bounds(client, along))
+        let tray_start = client_layout(client).apps.0;
+        let grid = side_titles().then(|| Rows::side(client.right, tray_count()));
+        screen_bounds(bar, slot_bounds(client, tray_start, slot.map_or(0, |i| tray_slot(i, chevron_shown())), grid))
     });
     let fly = TRAYFLY.get();
     let overflow = if slot.is_none() && IsWindowVisible(fly) != 0 {
@@ -115,34 +121,31 @@ pub(super) fn taskband(skip: &mut Vec<HWND>, code: WPARAM, w: HWND, alive: impl 
 /// unanswered it says 0, and programs (this bar too, see `notif::welcome`) then keep their notifications to themselves.
 pub(super) const NOTIFY_STATE: u32 = 0x4EF;
 
-fn notify_state(explorer: usize, fullscreen: bool, quiet: bool) -> LRESULT {
+fn notify_state(explorer: usize, fullscreen: bool, quiet: bool, exclusive: bool) -> LRESULT {
     match explorer {
-        0 if fullscreen => 2, // QUNS_BUSY
-        0 if quiet => 6,      // QUNS_QUIET_TIME
-        0 => 5,               // QUNS_ACCEPTS_NOTIFICATIONS
+        0 if fullscreen || exclusive => 2, // QUNS_BUSY
+        0 if quiet => 6,                   // QUNS_QUIET_TIME
+        0 => 5,                            // QUNS_ACCEPTS_NOTIFICATIONS
         said => said as LRESULT,
     }
 }
 
 pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCDESTROY { super::taskband::uninstall(hwnd); }
     if msg == super::delivery::SHARED_DELIVERY && super::delivery::release(lp) {
         return 0;
     }
-    if msg == SET_OVERLAY {
-        set_overlay(wp as HWND, lp as HICON);
+    if msg == super::taskband::DRAIN {
+        super::taskband::drain(hwnd, wp as HWND);
+        return 0;
+    }
+    if super::taskband::BORROWED.contains(&msg) {
+        // Direct sends and the low-resource fallback already run on the UI thread.
+        if let Some(update) = crate::thumbs::thumbbar::Update::capture(wp as HWND, msg, lp) { update.apply(); }
         return 0;
     }
     if msg == progress::SET_VALUE || msg == progress::SET_STATE {
         progress::receive(msg, wp as HWND, lp);
-        return 0;
-    }
-    if msg == THUMBBAR_ADD || msg == THUMBBAR_UPDATE {
-        // the app's own buttons under its preview (#1813); S_OK either way, as the taskbar answers
-        crate::thumbs::thumbbar::receive(wp as HWND, lp, msg == THUMBBAR_ADD);
-        return 0;
-    }
-    if msg == THUMBBAR_SET_IMAGELIST {
-        crate::thumbs::thumbbar::receive_imagelist(wp as HWND, lp);
         return 0;
     }
     if msg != 0 && msg == SH_MSG.get() {
@@ -161,29 +164,27 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         if !other.is_null() {
             SendMessageTimeoutW(other, msg, wp, lp, SMTO_ABORTIFHUNG, 300, &mut said);
         }
-        return notify_state(said, FULLSCREEN.load(Relaxed), quiet::on());
+        return notify_state(said, FULLSCREEN.load(Relaxed), quiet::on(), cached_exclusive_ownership());
     }
     if msg == WM_COPYDATA {
         let c = &*(lp as *const Cds);
         if c.dw == 1 && c.cb as usize >= TRAY_DATA && !c.p.is_null() {
             let (ok, changed) = tray_msg(std::slice::from_raw_parts(c.p, c.cb as usize));
             if changed {
-                second::invalidate(); // the icons kept on the other monitors' bars
-                crate::icon_contrast::clear_cache(); // replaced or removed icons may free handles the next icon reuses
                 let bar = BAR.load(Relaxed) as HWND;
+                if !bar.is_null() {
+                    super::repaint_if_changed(bar, false); // and the other monitors' bars: only for an icon that one of them shows
+                }
                 if IsWindowVisible(TRAYFLY.get()) != 0 {
                     fly_refresh(); // startup apps can add another row while the overflow is open
-                } else if !bar.is_null() {
-                    super::repaint_if_changed(bar, false);
                 }
             }
             return ok as LRESULT;
         }
-        if c.dw == 3 && c.cb >= 40 && !c.p.is_null() {
-            if let Some(r) = icon_rect(std::slice::from_raw_parts(c.p, c.cb as usize)) {
+        if c.dw == 3 && c.cb >= 40 && !c.p.is_null()
+            && let Some(r) = icon_rect(std::slice::from_raw_parts(c.p, c.cb as usize)) {
                 return r;
             }
-        }
         // SHAppBarMessage (our own bar's work-area reservation, ABM_SETSTATE...) also goes to "Shell_TrayWnd": hand it to explorer's
         // with a timeout: a hung explorer must not freeze the bar. Without explorer's taskbar (rs-shell), answer the bar position
         // ourselves: nobody else does.
@@ -207,10 +208,11 @@ mod tests {
 
     #[test]
     fn programs_may_notify_unless_explorer_or_the_bar_knows_better() {
-        assert_eq!(notify_state(0, false, false), 5);
-        assert_eq!(notify_state(0, true, true), 2);
-        assert_eq!(notify_state(0, false, true), 6);
-        assert_eq!(notify_state(4, false, false), 4); // Explorer knows of a presentation
+        assert_eq!(notify_state(0, false, false, false), 5);
+        assert_eq!(notify_state(0, true, true, false), 2);
+        assert_eq!(notify_state(0, false, false, true), 2); // exclusive display owner: FULLSCREEN missed it
+        assert_eq!(notify_state(0, false, true, false), 6);
+        assert_eq!(notify_state(4, false, false, false), 4); // Explorer knows of a presentation
     }
 
     #[test]

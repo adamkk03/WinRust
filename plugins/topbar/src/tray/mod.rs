@@ -3,18 +3,23 @@ use super::*;
 
 pub(crate) mod appbar;
 mod delivery;
+mod drawn;
 pub(super) mod hover;
 mod msg;
 mod proc;
+pub(crate) mod taskband;
 mod order;
+mod rows;
+pub(crate) use rows::{Rows, tip_center};
 mod reserve;
 #[cfg(test)]
 mod appbar_tests;
 #[cfg(test)]
 mod tray_tests;
 
+pub(crate) use drawn::{drawn_sig, free_icon};
 pub(crate) use msg::window_pid;
-pub(crate) use proc::{tray_px, main_icon_bounds, overflow_icon_bounds};
+pub(crate) use proc::{tray_px, main_icon_bounds, slot_bounds, overflow_icon_bounds};
 pub(crate) use proc::tray_proc;
 pub(crate) use order::{tray_click, bar_idx, drag_shown, windows_promoted, chevron_shown, tray_count, tray_slot, drag_overflow, over_idx, reset_shown, toggle_shown};
 #[cfg(test)]
@@ -67,8 +72,8 @@ pub(super) unsafe fn create_host() {
         if m != 0 { ChangeWindowMessageFilterEx(host, m, MSGFLT_ALLOW, null_mut()); }
     }
     // ITaskbarList::HrInit reads the task band from this property of the first Shell_TrayWnd, which is ours: without it
-    // HrInit failed (E_NOTIMPL) for every app while the bar ran. DeleteTab / AddTab then come here (tray_proc).
-    SetPropW(host, wide("TaskbandHWND").as_ptr(), host);
+    // HrInit failed (E_NOTIMPL) for every app while the bar ran. The receiver queues DeleteTab / AddTab for tray_proc.
+    taskband::install(host);
 }
 
 /// Posts EXPLORER_GONE to the bar when the process that owns explorer's taskbar `tray` ends (crash, killed, signed out).
@@ -115,6 +120,8 @@ pub(super) unsafe fn explorer_gone(bar: HWND) {
     NOTIFY_RECT.set(None);
     appbar::clear();
     if !winrust_common::settings::explorer_comes() {
+        crate::startup::ensure_hide_minimized();
+        crate::startup::claim_taskman(bar);
         create_host();
         announce();
         return;
@@ -137,6 +144,10 @@ pub(super) unsafe fn host_back(bar: HWND) {
         return;
     }
     KillTimer(bar, HOST_TIMER);
+    if !ready {
+        crate::startup::ensure_hide_minimized();
+        crate::startup::claim_taskman(bar);
+    }
     create_host();
     announce();
 }
@@ -214,7 +225,7 @@ pub(crate) unsafe fn sync_host() {
         Some((apps0, clock1, len, v)) if len == bar_len && v == is_vert => (apps0, clock1),
         _ => {
             let l = layout(bar_len);
-            let s = (argus::tray_start(l.apps.0, l.sys.0), l.clock.1);
+            let s = (argus::tray_start(l.apps.0, l.wid.0, l.sys.0), l.clock.1);
             NOTIFY_SPAN.set(Some((s.0, s.1, bar_len, is_vert)));
             s
         }
@@ -227,30 +238,32 @@ pub(crate) unsafe fn sync_host() {
     }
 }
 
-/// First top-level window of the class that is not our own tray host (explorer's real taskbar).
+/// First top-level window of the class that is not our own tray host (for `Shell_TrayWnd`, validated against `explorer.exe`).
 pub(crate) unsafe fn find_other(class: &str) -> HWND {
-    let (c, own, mut h) = (wide(class), HOST_HWND.load(Relaxed) as HWND, null_mut());
-    loop {
+    let own = HOST_HWND.load(Relaxed) as HWND;
+    if class == "Shell_TrayWnd" {
+        return winrust_common::settings::find_shell_tray_wnd_excluding(own).hwnd();
+    }
+    let (c, mut h) = (wide(class), null_mut());
+    for _ in 0..64 {
         h = FindWindowExW(null_mut(), h, c.as_ptr(), null());
         if h.is_null() || h != own {
             return h;
         }
     }
+    null_mut()
+}
+
+/// Three-state lookup of Explorer's primary `Shell_TrayWnd`, preserving `Unverified` vs `NotFound`
+/// for callers that decide whether to spawn `explorer.exe` or claim taskman registration.
+pub(crate) unsafe fn tray_state() -> winrust_common::settings::ShellTray {
+    winrust_common::settings::find_shell_tray_wnd_excluding(HOST_HWND.load(Relaxed) as HWND)
 }
 
 /// Explorer's taskbars: the primary first (may be null), then one per other monitor. All of them: a second monitor's taskbar
 /// left visible made every tick re-hide the others, which explorer then showed again (5 Hz flicker, #252).
 pub(crate) unsafe fn tray() -> Vec<HWND> {
-    let (c, own, mut h, mut v) = (wide("Shell_SecondaryTrayWnd"), HOST_HWND.load(Relaxed) as HWND, null_mut(), vec![find_other("Shell_TrayWnd")]);
-    loop {
-        h = FindWindowExW(null_mut(), h, c.as_ptr(), null());
-        if h.is_null() {
-            return v;
-        }
-        if h != own {
-            v.push(h);
-        }
-    }
+    winrust_common::settings::find_shell_tray_wnds_excluding(HOST_HWND.load(Relaxed) as HWND)
 }
 
 /// Some apps allocate a fresh icon ID on every TaskbarCreated. Retry only missing windows (#552, #799).

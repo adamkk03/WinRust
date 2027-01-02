@@ -4,8 +4,8 @@
 use super::*;
 
 mod navigation;
+pub(super) mod recent;
 mod load; // the cards' icons and previews, one at a time
-
 thread_local! {
     pub(super) static SWWND: Cell<HWND> = const { Cell::new(null_mut()) }; // the Alt+Tab switcher
     pub(super) static SW: RefCell<(Vec<HWND>, usize)> = const { RefCell::new((Vec::new(), 0)) }; // its windows (z-order) and selection
@@ -20,6 +20,20 @@ thread_local! {
     pub(super) static SW_PT: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     // a game's cursor clip when the switcher opened, and its window: put back on close when we return to it
     pub(super) static SW_CLIP: Cell<Option<(RECT, HWND)>> = const { Cell::new(None) };
+    // force_fg takes the foreground by attaching and detaching its input queue, and that churn deactivates the window
+    // for a moment: it must not close the grid it has just shown (#4801)
+    static SW_ACTIVATING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Use the app behind the switcher for window coverage while Alt+Tab has focus.
+pub(crate) unsafe fn foreground_app() -> HWND {
+    let fg = GetForegroundWindow();
+    if !fg.is_null() && fg == SWWND.get() { ORIGIN.get() } else { fg }
+}
+
+pub(crate) unsafe fn switcher_open() -> bool {
+    let sw = SWWND.get();
+    SWITCHING.load(Relaxed) || (!sw.is_null() && IsWindowVisible(sw) != 0)
 }
 
 /// Keep windows on the listed foreground window's monitor, falling back to the pointer
@@ -45,7 +59,8 @@ pub(super) unsafe fn alt_tab(back: bool, by_row: bool) {
     if IsWindowVisible(sw) == 0 {
         if by_row { return; } // A queued arrow must not reopen a dismissed switcher.
         let mut v = alt_tab_windows(); // z-order: the active window first, then the one before it
-        let front = GetForegroundWindow(); // one snapshot: the order and the per-monitor pick must agree on the active window
+        let fg = GetForegroundWindow(); // keep the actual popup for cancellation and cursor restoration
+        let front = recent::card_for(fg, &v).unwrap_or(fg);
         // per monitor: only the windows on the active window's monitor (the pointer's when the active window is not listed,
         // e.g. the desktop or the bar), shown on that monitor; one window or none too, never another monitor's. A minimized
         // window counts on the monitor of its restore rectangle (MonitorFromWindow uses it), where it comes back.
@@ -78,15 +93,14 @@ pub(super) unsafe fn alt_tab(back: bool, by_row: bool) {
         }
         // Filtering preserves z-order within each tier. Only query topmost styles for
         // windows that made the grid, then move overlays behind normal windows (#549).
-        let with_topmost: Vec<_> = v.iter().map(|&w| (w, GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0)).collect();
-        v = alt_order::switcher_order(&with_topmost, Some(front));
-        SW.set((v, if n == 1 { 0 } else if back { n - 1 } else { 1 }));
+        v = recent::live_order(&v, front);
+        let desktop = recent::apply_desktop(&mut v, front);
+        SW.set((v, if back { n - 1 } else { usize::from(n > 1 && !desktop) }));
         SW_MON.set(mon);
         // a game in mouse-look clips the pointer to a pixel at its center and re-clips it while it keeps the focus, so the
         // pointer snaps back the moment it leaves the cards. Take the focus (as the system switcher does) so the game lets
         // the pointer go anywhere, and release the clip too in case it keeps it without the focus.
         let mut c: RECT = zeroed();
-        let fg = GetForegroundWindow();
         ORIGIN.set(fg);
         SW_CLIP.set(None);
         if GetClipCursor(&mut c) != 0 && clipped(&c) {
@@ -97,7 +111,9 @@ pub(super) unsafe fn alt_tab(back: bool, by_row: bool) {
         sw_layout(sw);
         outside_click::watch();
         // Own the foreground until the handoff, even when the cursor was not clipped.
+        SW_ACTIVATING.set(true);
         force_fg(sw);
+        SW_ACTIVATING.set(false);
         InvalidateRect(sw, null(), 0);
     } else {
         navigation::step(sw, back, by_row);
@@ -168,17 +184,23 @@ unsafe fn active_popup(w: HWND) -> HWND {
 /// worker would let the next Alt+Tab run against the previous foreground again.
 unsafe fn switch_to_card(w: HWND) {
     let target = active_popup(w);
-    if GetForegroundWindow() == target && IsIconic(target) == 0 { return; }
+    if GetForegroundWindow() == target && !crate::activate::needs_restore(target) { return; }
     let mut pid = 0;
     GetWindowThreadProcessId(target, &mut pid);
     if pid != 0 { AllowSetForegroundWindow(pid); }
     // Keep slow cross-thread restores off the bar thread. Windows preserves
     // WPF_RESTORETOMAXIMIZED, and the bar remembers windows it minimized itself.
-    if IsIconic(w) != 0 { restore_card(w); }
-    if target != w && IsIconic(target) != 0 { restore_card(target); }
-    if SetForegroundWindow(target) == 0 {
-        bring(target); // keep the existing worker fallback for a refused activation
+    if crate::activate::needs_restore(w) { restore_card(w); }
+    if target != w && crate::activate::needs_restore(target) { restore_card(target); }
+    if SetForegroundWindow(target) == 0 || crate::activate::parked(target) {
+        bring(target); // also unparks a window SetForegroundWindow accepted while invisible (#4134)
     }
+}
+
+/// A `WM_ACTIVATE (WA_INACTIVE)` closes the grid only once it is open and has taken the foreground: the churn of
+/// `force_fg` while it does must not close the grid it has just shown (#4801).
+fn cancel_on_deactivate(switching: bool, activating: bool, visible: bool) -> bool {
+    switching && !activating && visible
 }
 
 fn handoff<T>(target: Option<T>, activate: impl FnOnce(T), hide: impl FnOnce()) {
@@ -209,6 +231,7 @@ pub(super) unsafe fn alt_done(cancel: bool) {
     } else { selected };
     // Hiding the active popup first gives Windows a chance to reactivate the old app.
     handoff(target, |w| {
+        if !cancel { recent::remember(previous, w); }
         if !cancel && w as isize != FS_WND.get() { FS_LEFT.set(now_ms()); }
         switch_to_card(w);
     }, || { ShowWindow(sw, SW_HIDE); });
@@ -222,9 +245,8 @@ pub(super) unsafe fn alt_done(cancel: bool) {
         r.clear();
     });
     SW.take();
-    if let Some((c, fg)) = SW_CLIP.take() {
-        if GetForegroundWindow() == fg { ClipCursor(&c); }
-    }
+    if let Some((c, fg)) = SW_CLIP.take()
+        && GetForegroundWindow() == fg { ClipCursor(&c); }
     update_remote_fg(GetForegroundWindow());
 }
 
@@ -242,7 +264,16 @@ pub(super) unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
         thumbs::CARD_ICON_READY => thumbs::take_exe_icons(),
         load::SW_LOAD => load::card(hwnd, wp, lp),
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
-        WM_ACTIVATE if (wp & 0xffff) == WA_INACTIVE as usize => if SWITCHING.swap(false, Relaxed) && IsWindowVisible(hwnd) != 0 { alt_done(true); },
+        // a window of ours takes the foreground from inside its own loop: the fallback of fg::force for a grid Windows
+        // refused to put in front, as the bar and the flyouts do. A hidden grid that took it stranded the focus on the
+        // bar (#4801).
+        msg if msg == winrust_common::fg::WM_FORCE => { winrust_common::fg::take_foreground(hwnd); return 0; }
+        WM_ACTIVATE if (wp & 0xffff) == WA_INACTIVE as usize => {
+            if cancel_on_deactivate(SWITCHING.load(Relaxed), SW_ACTIVATING.get(), IsWindowVisible(hwnd) != 0) {
+                SWITCHING.store(false, Relaxed);
+                alt_done(true);
+            }
+        }
         WM_MOUSEMOVE => {
             if SW_PT.get().is_some_and(|p| nudged(p, cursor(), sc(10))) {
                 return 0;
@@ -289,7 +320,7 @@ pub(super) unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
             }
         }
         WM_MBUTTONUP => { if let Some(k) = at() { alt_close(k); } }
-        WM_MOUSEWHEEL => alt_tab((wp >> 16) as i16 > 0, false),
+        WM_MOUSEWHEEL => navigation::step(hwnd, (wp >> 16) as i16 > 0, true),
         WM_TIMER if wp == SW_CLIP_TIMER => { ClipCursor(null()); }
         WM_TIMER if wp == switcher_hover::SW_HOVER_TIMER => switcher_hover::fired(hwnd),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -300,6 +331,14 @@ pub(super) unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn a_deactivation_while_taking_the_foreground_keeps_the_grid() {
+        assert!(super::cancel_on_deactivate(true, false, true));
+        assert!(!super::cancel_on_deactivate(true, true, true), "force_fg's own churn closed the grid");
+        assert!(!super::cancel_on_deactivate(false, false, true));
+        assert!(!super::cancel_on_deactivate(true, false, false));
+    }
 
     #[test]
     fn switcher_hands_off_before_hiding() {

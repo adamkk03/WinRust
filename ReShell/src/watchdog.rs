@@ -5,7 +5,8 @@
 //! dying is given up after `MAX_RESTARTS` tries in a row, so a bar that crashes on start cannot loop forever; the taskbar
 //! then stays. What each try did goes to `%LOCALAPPDATA%\reshell\log.txt`.
 use std::{io::{self, Write}, os::windows::process::CommandExt, path::Path, process::{Command, ExitStatus}, thread, time::Duration};
-use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE, STILL_ACTIVE}, System::{SystemInformation::GetLocalTime, Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}}, UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, IsWindowVisible}};
+use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE, HWND, STILL_ACTIVE}, System::{SystemInformation::GetLocalTime, Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}}, UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, IsWindowVisible}};
+use winrust_common::settings::{ShellTray, find_shell_tray_wnd};
 
 const MAX_RESTARTS: u32 = 3;
 const STABLE_CHECKS: u32 = 12; // ~60 s of a running bar: it was a one-off crash, the tries start over
@@ -18,6 +19,15 @@ fn wide(s: &str) -> Vec<u16> {
 /// Broken = no bar, and a taskbar that exists but is hidden.
 fn broken(bar_up: bool, tray_present: bool, tray_visible: bool) -> bool {
     !bar_up && tray_present && !tray_visible
+}
+
+/// Maps a verified `ShellTray` lookup to `(tray_present, tray_visible)`.
+/// `Unverified` must never trigger recovery actions (avoids restart loops when process query is denied).
+fn tray_state(lookup: ShellTray, is_visible: impl FnOnce(HWND) -> bool) -> (bool, bool) {
+    match lookup {
+        ShellTray::Valid(h) => (true, is_visible(h)),
+        ShellTray::NotFound | ShellTray::Unverified => (false, false),
+    }
 }
 
 /// How the bar's last process ended, from its exit code once its window is gone.
@@ -111,7 +121,8 @@ pub fn run() {
     let mut seen: Option<BarProcess> = None;
     loop {
         thread::sleep(Duration::from_secs(5));
-        let (bar, tray) = unsafe { (FindWindowW(wide("topbar").as_ptr(), std::ptr::null()), FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null())) };
+        let bar = unsafe { FindWindowW(wide("topbar").as_ptr(), std::ptr::null()) };
+        let tray = find_shell_tray_wnd();
         if !bar.is_null() {
             let mut pid = 0;
             unsafe { GetWindowThreadProcessId(bar, &mut pid) };
@@ -119,7 +130,8 @@ pub fn run() {
                 seen = BarProcess::open(pid);
             }
         }
-        let broke = broken(!bar.is_null(), !tray.is_null(), !tray.is_null() && unsafe { IsWindowVisible(tray) } != 0);
+        let (tray_present, tray_visible) = tray_state(tray, |h| unsafe { IsWindowVisible(h) } != 0);
+        let broke = broken(!bar.is_null(), tray_present, tray_visible);
         let end = if broke { end_of(seen.as_ref().and_then(BarProcess::exit_code)) } else { End::Unknown };
         let act = g.step(!bar.is_null(), broke, matches!(end, End::Stopped(_)));
         if act != Act::Nothing {
@@ -147,14 +159,22 @@ fn recover(topbar: &Path, end: End, restart: bool) -> String {
     if !restart {
         return format!("{done}, bar left closed");
     }
-    let start = match Command::new("schtasks").args(["/run", "/tn", "topbar"]).creation_flags(NO_WINDOW).status() {
-        Ok(s) if s.success() => "bar started by its task".to_string(),
-        task => {
-            let exe = Command::new(topbar).creation_flags(NO_WINDOW).spawn(); // detached: the bar outlives this call
-            format!("task: {}, bar started from the exe: {}", shown(&task), exe.map_or_else(|e| e.to_string(), |_| "yes".into()))
-        }
-    };
+    let paused = winrust_common::topbar_task::is_paused();
+    let out = winrust_common::topbar_task::try_start_topbar_task(paused);
+    let start = finish_restart(out, || Command::new(topbar).creation_flags(NO_WINDOW).spawn().map(|_| ()));
     format!("{done}, {start}")
+}
+
+fn finish_restart(out: winrust_common::topbar_task::TaskStartOutcome, spawn_exe: impl FnOnce() -> io::Result<()>) -> String {
+    use winrust_common::topbar_task::LaunchAction;
+    match out.action {
+        LaunchAction::RunTask => "bar started by its task".to_string(),
+        LaunchAction::Skip(reason) => format!("bar left closed (policy={reason:?}, query_hr={:?}, run_hr={:?})", out.query_hr, out.run_hr),
+        LaunchAction::DirectSpawn => {
+            let exe = spawn_exe(); // detached: the bar outlives this call
+            format!("task missing, bar started from the exe: {}", exe.map_or_else(|e| e.to_string(), |_| "yes".into()))
+        }
+    }
 }
 
 fn shown(r: &io::Result<ExitStatus>) -> String {
@@ -178,6 +198,18 @@ mod tests {
         assert!(!broken(true, true, false)); // bar running: taskbar is meant to be hidden
         assert!(!broken(false, true, true)); // taskbar already back
         assert!(!broken(false, false, false)); // explorer restarting
+    }
+
+    #[test]
+    fn unverified_and_not_found_tray_never_trigger_recovery() {
+        let (present, visible) = tray_state(ShellTray::Unverified, |_| unreachable!("must not query unverified hwnd"));
+        assert!(!broken(false, present, visible));
+        let (present, visible) = tray_state(ShellTray::NotFound, |_| unreachable!("must not query missing hwnd"));
+        assert!(!broken(false, present, visible));
+        let (present, visible) = tray_state(ShellTray::Valid(0x1234 as HWND), |_| false);
+        assert!(broken(false, present, visible));
+        let (present, visible) = tray_state(ShellTray::Valid(0x1234 as HWND), |_| true);
+        assert!(!broken(false, present, visible));
     }
 
     #[test]
@@ -248,5 +280,37 @@ mod tests {
             g.step(true, false, false);
         }
         assert_eq!(g.restarts, 0);
+    }
+
+    #[test]
+    fn finish_restart_respects_policy_and_only_spawns_when_task_missing() {
+        use winrust_common::topbar_task::{LaunchAction, SkipReason, TaskStartOutcome, TopbarTaskState};
+        for reason in [SkipReason::Paused, SkipReason::Disabled, SkipReason::Inaccessible] {
+            let out = TaskStartOutcome {
+                task_state: Some(TopbarTaskState::Disabled),
+                query_hr: Some(0x8007_0005),
+                action: LaunchAction::Skip(reason),
+                run_hr: None,
+            };
+            let msg = finish_restart(out, || panic!("must not spawn exe when skipped ({reason:?})"));
+            assert!(msg.contains("bar left closed"), "msg={msg}");
+        }
+        let run_out = TaskStartOutcome {
+            task_state: Some(TopbarTaskState::Enabled),
+            query_hr: None,
+            action: LaunchAction::RunTask,
+            run_hr: None,
+        };
+        assert_eq!(finish_restart(run_out, || panic!("task already ran")), "bar started by its task");
+
+        let miss_out = TaskStartOutcome {
+            task_state: Some(TopbarTaskState::Missing),
+            query_hr: Some(0x8007_0002),
+            action: LaunchAction::DirectSpawn,
+            run_hr: None,
+        };
+        let mut spawned = false;
+        let msg = finish_restart(miss_out, || { spawned = true; Ok(()) });
+        assert!(spawned && msg.contains("bar started from the exe: yes"), "msg={msg}");
     }
 }

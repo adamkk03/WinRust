@@ -55,7 +55,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     GetClientRect(h, &mut cr);
                     d.x = x;
                     d.slot = tab_gap(&l.tabs, x);
-                    d.outside = x < 0 || x >= cr.right || y < 0 || y >= sc(40);
+                    d.outside = x < 0 || x >= cr.right || y < 0 || y >= sc(TAB_ROW_H);
                     // over another explorer window? then that window shows the gap and takes the tab on release
                     let mut sp = POINT { x, y };
                     ClientToScreen(h, &mut sp);
@@ -68,10 +68,10 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     TABDRAG.set(Some(d));
                     if d.outside {
                         if !d.target.is_null() {
-                            let hint = t!("Отпустите, чтобы перенести в это окно", "Release to move to this window", ar: "أفلت للنقل إلى هذه النافذة", ja: "離すとこのウィンドウに移動します", pt: "Solte para mover para esta janela", zh: "松开以移动到该窗口", es: "Suelta para mover a esta ventana", de: "Loslassen, um in dieses Fenster zu verschieben", fr: "Relâchez pour déplacer dans cette fenêtre", tr: "Bırakınca bu pencereye taşınır", tw: "放開即可移到此視窗", ko: "놓으면 이 창으로 이동합니다", uk: "Відпустіть, щоб перемістити в це вікно", pl: "Upuść, aby przenieść do tego okna");
+                            let hint = tr!("rust_explorer.release_to_move_to_this_window");
                             show_drag_hint(h, x, y, hint);
                         } else if l.tabs.len() > 1 {
-                            let hint = t!("Отпустите, чтобы открыть в новом окне", "Release to open in a new window", ar: "أفلت للفتح في نافذة جديدة", ja: "離すと新しいウィンドウで開きます", pt: "Solte para abrir em uma nova janela", zh: "松开以在新窗口中打开", es: "Suelta para abrir en una ventana nueva", de: "Loslassen, um in einem neuen Fenster zu öffnen", fr: "Relâchez pour ouvrir dans une nouvelle fenêtre", tr: "Bırakınca yeni bir pencerede açılır", tw: "放開即可在新視窗中開啟", ko: "놓으면 새 창에서 열립니다", uk: "Відпустіть, щоб відкрити в новому вікні", pl: "Upuść, aby otworzyć w nowym oknie");
+                            let hint = tr!("rust_explorer.release_to_open_in_a_new_window");
                             show_drag_hint(h, x, y, hint);
                         } else {
                             hide_tip(h);
@@ -84,7 +84,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 }
             }
             let l = layout_now();
-            let k = match hit(&l, x, y) { NONE => crumb_at(x, y).map_or(NONE, |i| CRUMB + i as i32), k => k };
+            let k = match hit(&l, x, y) { NONE => crumb_hit(x, y), k => k };
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
             if HOT.replace(k) != k {
@@ -98,26 +98,53 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             HOT.set(NONE);
             InvalidateRect(h, ptr::null(), 0);
         }
-        WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN => {
             hide_tip(h);
             let l = layout_now();
             let k = hit(&l, x, y);
             if k == NONE {
+                if crumb_overflow_at(x, y) {
+                    if m == WM_LBUTTONDOWN {
+                        crate::edits::close_if_inactive();
+                        PRESS.set((CRUMB_OVERFLOW, now()));
+                        open_overflow_menu(h);
+                    }
+                    return 0;
+                }
+                if let Some(ci) = crumb_chev_at(x, y) {
+                    if m == WM_LBUTTONDOWN {
+                        crate::edits::close_if_inactive();
+                        PRESS.set((CRUMB_CHEV + ci as i32, now()));
+                        open_chevron_menu(h, ci);
+                    }
+                    return 0;
+                }
+                if m == WM_LBUTTONDBLCLK && inside(&l.pill, x, y) {
+                    if searching() && !recent() { crate::edits::search_focus(); } else { crate::edits::address_focus(); }
+                    InvalidateRect(h, ptr::null(), 0);
+                    return 0;
+                }
                 if let Some(i) = crumb_at(x, y) {
                     if m == WM_MBUTTONDOWN { // as on a folder in the list
                         if let Some(p) = crumb_path(i) { crate::tab_open(p); }
                         return 0;
                     }
+                    if crumb_is_current(i) { return 0; }
+                    crate::edits::close_if_inactive();
                     PRESS.set((CRUMB + i as i32, now()));
                     PostMessageW(GetParent(h), WM_UI, 21, i as isize); // a path part: go there
                 } else if inside(&l.pill, x, y) {
-                    if searching() { crate::edits::search_focus(); } else { crate::edits::address_focus(); }
+                    if searching() && !recent() { crate::edits::search_focus(); } else { crate::edits::address_focus(); }
+                } else {
+                    crate::edits::close_if_inactive();
                 }
                 InvalidateRect(h, ptr::null(), 0);
                 return 0;
             }
+            crate::edits::close_if_inactive();
+            let left_click = matches!(m, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
             if k == TABS_PREV || k == TABS_NEXT {
-                if m == WM_LBUTTONDOWN {
+                if left_click {
                     let (n, active) = ST.with(|c| c.try_borrow().map_or((1, 0), |s| (s.tabs.len(), s.active)));
                     let mut cr: RECT = std::mem::zeroed();
                     GetClientRect(h, &mut cr);
@@ -131,7 +158,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             PRESS.set((k, now()));
             InvalidateRect(h, ptr::null(), 0);
             // a tab pressed can be dragged along the bar, pulled out into a window of its own, or dropped on another explorer
-            if m == WM_LBUTTONDOWN && (TAB..CLOSE).contains(&k) {
+            if left_click && (TAB..CLOSE).contains(&k) {
                 let from = (k - TAB) as usize;
                 TABDRAG.set(Some(TabDrag { from, x0: x, y0: y, x, moved: false, slot: from, outside: false, target: ptr::null_mut() }));
                 SetCapture(h);
@@ -152,7 +179,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if wp & 0x0008 != 0 { return 0; } // Ctrl+wheel zooms the folder view
             let mut pt = POINT { x, y };
             ScreenToClient(h, &mut pt);
-            if pt.y < 0 || pt.y >= sc(40) { return 0; }
+            if pt.y < 0 || pt.y >= sc(TAB_ROW_H) { return 0; }
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(h, &mut cr);
             let (n, active) = ST.with(|c| c.try_borrow().map_or((1, 0), |s| (s.tabs.len(), s.active)));
@@ -177,19 +204,18 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     ClientToScreen(h, &mut sp);
                     let slot = send_tab_hover(d.target, sp);
                     let dir = ST.with_borrow(|st| st.tabs.get(d.from).map(|t| t.dir.clone()));
-                    if let (Some(slot), Some(dir)) = (slot, dir) {
-                        if send_tab_move(d.target, slot, &dir) {
+                    if let (Some(slot), Some(dir)) = (slot, dir)
+                        && send_tab_move(d.target, slot, &dir) {
                             PostMessageW(GetParent(h), WM_UI, 29, d.from as isize);
                             return 0;
                         }
-                    }
                     send_tab_leave(d.target);
                     return 0;
                 }
                 let l = layout_now();
                 let mut cr: RECT = std::mem::zeroed();
                 GetClientRect(h, &mut cr);
-                let outside = x < 0 || x >= cr.right || y < 0 || y >= sc(40);
+                let outside = x < 0 || x >= cr.right || y < 0 || y >= sc(TAB_ROW_H);
                 if outside {
                     // pulled out of the tab bar: the tab opens in a new explorer window
                     if l.tabs.len() > 1 { PostMessageW(GetParent(h), WM_UI, 28, d.from as isize); }
@@ -211,16 +237,15 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         WM_RBUTTONDOWN => return 0, // handled on the release; the painted chrome has no default menu
         WM_RBUTTONUP => {
-            // unused toolbar space (not a button, a tab or the address pill): the current folder's own menu
             let l = layout_now();
-            if y >= sc(40) && hit(&l, x, y) == NONE && !inside(&l.pill, x, y) {
-                PostMessageW(GetParent(h), WM_UI, 23, 0);
-            }
+            chrome_menu::handle_rclick(h, &l, x, y);
         }
         WM_COMMAND if (wp >> 16) == 0x0100 || (wp >> 16) == 0x0200 => {
-            // edit got / lost focus: shown only while typing (the path parts otherwise), outline colour
-            ShowWindow(lp as HWND, if (wp >> 16) == 0x0100 { SW_SHOW } else { SW_HIDE });
-            if (wp >> 16) == 0x0200 {
+            // edit got / lost focus: keep visible when focus left to another app (Win+V, Ditto, IME) so external paste works
+            if (wp >> 16) == 0x0100 {
+                ShowWindow(lp as HWND, SW_SHOW);
+            } else if !crate::edits::keep_edit_open() {
+                ShowWindow(lp as HWND, SW_HIDE);
                 set_asking(false); // left without a search: the box is an address again
                 SendMessageW(lp as HWND, 0x1501, 0, w("").as_ptr() as isize); // EM_SETCUEBANNER: no hint
             }

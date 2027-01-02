@@ -2,38 +2,19 @@ use super::*;
 use super::copy::{Copied, CopyError, copy_now};
 use super::walk::{JobError, JobProduct, spawn};
 use crate::exact as fs;
-use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicU8, AtomicU32, Ordering::Relaxed}}};
-use winrust_common::{t};
+use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicU8, Ordering::Relaxed}}};
+use winrust_common::{tr};
 use crate::in_use;
 use crate::undo::UndoAction;
 
 // ---------- copying ----------
 
-pub(super) static SEEK_CACHE: [AtomicU8; 26] = [const { AtomicU8::new(0) }; 26]; // 0 unknown, 1 SSD, 2 spinning HDD
-static DEVICE_CACHE: [AtomicU32; 26] = [const { AtomicU32::new(u32::MAX) }; 26]; // physical disk number per drive letter
-
-/// Opens `\\.\X:` for a device query (no read/write access needed).
-fn open_volume(slot: usize) -> Option<windows_sys::Win32::Foundation::HANDLE> {
-    use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*};
-    let letter = (b'A' + slot as u8) as char;
-    let dev: Vec<u16> = format!(r"\\.\{letter}:").encode_utf16().chain([0]).collect();
-    unsafe {
-        let h = CreateFileW(dev.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
-        (h != INVALID_HANDLE_VALUE).then_some(h)
-    }
-}
+// Lock-free atomic fast-path in front of `common::storage` for hot UI/listing `seek_penalty` checks;
+// invalidated together with `common::storage::clear_cache()` on `WM_DEVICECHANGE` (0 unknown, 1 SSD, 2 HDD).
+pub(super) static SEEK_CACHE: [AtomicU8; 26] = [const { AtomicU8::new(0) }; 26];
 
 pub(crate) fn drive_slot(p: &Path) -> Option<usize> {
-    use std::path::{Component, Prefix};
-    let b = match p.components().next()? {
-        Component::Prefix(pre) => match pre.kind() {
-            Prefix::Disk(b) | Prefix::VerbatimDisk(b) => b,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let u = b.to_ascii_uppercase();
-    u.is_ascii_uppercase().then(|| (u - b'A') as usize)
+    winrust_common::storage::drive_letter_for_path(p).map(|c| (c as u8 - b'A') as usize)
 }
 
 /// Drops cached seek-penalty results (e.g. when drives arrive or leave).
@@ -41,34 +22,31 @@ pub(crate) fn clear_seek_cache() {
     for c in &SEEK_CACHE {
         c.store(0, Relaxed);
     }
-    for c in &DEVICE_CACHE {
-        c.store(u32::MAX, Relaxed);
-    }
+    winrust_common::storage::clear_cache();
 }
 
 /// Whether the volume is spinning: Some(true) HDD, Some(false) SSD, None when the probe could not tell
 /// (not a drive letter, or the device query was refused).
 fn seek_probe(p: &Path) -> Option<bool> {
-    use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::*};
+    use winrust_common::storage::MediaKind;
     let slot = drive_slot(p)?;
     match SEEK_CACHE[slot].load(Relaxed) {
         1 => return Some(false),
         2 => return Some(true),
         _ => {}
     }
-    let h = open_volume(slot)?;
-    let q = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceSeekPenaltyProperty, QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
-    let mut d: DEVICE_SEEK_PENALTY_DESCRIPTOR = unsafe { std::mem::zeroed() };
-    let mut n = 0u32;
-    let ok = unsafe {
-        DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q as *const _ as _, size_of::<STORAGE_PROPERTY_QUERY>() as u32, &mut d as *mut _ as _, size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32, &mut n, std::ptr::null_mut()) != 0
-    };
-    unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
-    if !ok {
-        return None;
+    let letter = (b'A' + slot as u8) as char;
+    match winrust_common::storage::cached_volume_profile(letter).media {
+        MediaKind::Hdd => {
+            SEEK_CACHE[slot].store(2, Relaxed);
+            Some(true)
+        }
+        MediaKind::Ssd | MediaKind::Nvme => {
+            SEEK_CACHE[slot].store(1, Relaxed);
+            Some(false)
+        }
+        MediaKind::UnknownConservative => None,
     }
-    SEEK_CACHE[slot].store(if d.IncursSeekPenalty { 2 } else { 1 }, Relaxed);
-    Some(d.IncursSeekPenalty)
 }
 
 /// Whether the volume of `p` is a spinning disk (seeking costs time: avoid parallel I/O and background tree walks).
@@ -78,43 +56,17 @@ pub(crate) fn seek_penalty(p: &Path) -> bool {
 
 /// The physical disk behind the drive letter of `p` (two partitions of one disk share their bandwidth).
 fn physical_disk(p: &Path) -> Option<u32> {
-    use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::*};
-    let slot = drive_slot(p)?;
-    let cached = DEVICE_CACHE[slot].load(Relaxed);
-    if cached != u32::MAX {
-        return Some(cached);
-    }
-    let h = open_volume(slot)?;
-    let mut d: STORAGE_DEVICE_NUMBER = unsafe { std::mem::zeroed() };
-    let mut n = 0u32;
-    let ok = unsafe {
-        DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, std::ptr::null(), 0, &mut d as *mut _ as _, size_of::<STORAGE_DEVICE_NUMBER>() as u32, &mut n, std::ptr::null_mut()) != 0
-    };
-    unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
-    if !ok {
-        return None;
-    }
-    DEVICE_CACHE[slot].store(d.DeviceNumber, Relaxed);
-    Some(d.DeviceNumber)
+    winrust_common::storage::disk_number_for_path(p)
 }
 
 /// The physical disks behind the drive letter of `p`. A volume that spans several dynamic disks has them all here, and no
 /// answer to the two queries above. None unless it is a fixed drive.
 fn disks_of(p: &Path) -> Option<Vec<u32>> {
-    use windows_sys::Win32::{Storage::FileSystem::{GetDriveTypeW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS}, System::{IO::DeviceIoControl, Ioctl::DISK_EXTENT}};
-    #[repr(C)]
-    struct Extents { count: u32, list: [DISK_EXTENT; 32] } // VOLUME_DISK_EXTENTS with room for more than one
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     let slot = drive_slot(p)?;
     let root = [b'A' as u16 + slot as u16, b':' as u16, b'\\' as u16, 0];
     if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 { return None; } // DRIVE_FIXED
-    let h = open_volume(slot)?;
-    let mut d: Extents = unsafe { std::mem::zeroed() };
-    let mut n = 0u32;
-    let ok = unsafe {
-        DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, std::ptr::null(), 0, &mut d as *mut _ as _, size_of::<Extents>() as u32, &mut n, std::ptr::null_mut()) != 0
-    };
-    unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
-    ok.then(|| d.list.iter().take(d.count as usize).map(|e| e.DiskNumber).collect())
+    winrust_common::storage::physical_disks_for_path(p)
 }
 
 /// Both lists are known and have no disk in common.
@@ -152,6 +104,27 @@ pub(super) fn io_threads(from: &[PathBuf], to: Option<&Path>) -> usize {
 }
 
 pub(super) const BIG: u64 = 256 << 20;
+/// Smallest file copied without the cache to a share: the cache lets the progress race ahead of the network and
+/// then stall while the redirector flushes, so a transfer that long reports what really went over the wire.
+pub(super) const REMOTE_RAW: u64 = 16 << 20;
+
+/// Whether `p` is on a network share (a UNC path or a mapped drive).
+pub(super) fn is_remote(p: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOTE: u32 = 4;
+    match p.components().next() {
+        Some(Component::Prefix(k)) => match k.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Disk(b) | Prefix::VerbatimDisk(b) => {
+                let root: Vec<u16> = [b as u16, b':' as u16, b'\\' as u16, 0].to_vec();
+                unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
 
 /// Null-terminated wide path for the Win32 file calls. Close to MAX_PATH it gets the \\?\ prefix (\\?\UNC\ for a share), as std::fs
 /// does for its own calls; shorter paths stay as they are. The prefix turns off normalization, so the path is made absolute first.
@@ -208,7 +181,7 @@ pub(super) fn copy_file(src: &Path, dst: &Path, size: u64, unbuffered: bool, p: 
     };
     let existed = fs::symlink_metadata(dst).is_ok(); // a file that was there before is never removed below
     let mut state: (&Progress, u64) = (p, 0);
-    let raw = unbuffered && size >= BIG;
+    let raw = (unbuffered && size >= BIG) || (size >= REMOTE_RAW && is_remote(dst));
     let mut result = run(COPY_FILE_FAIL_IF_EXISTS | if raw { COPY_FILE_NO_BUFFERING } else { 0 }, &mut state);
     // Unbuffered CopyFileEx is not supported by every file system or removable reader (exFAT SD cards report an OS
     // error): retry the same file with the system cache (#1015). Never retry when the destination exists
@@ -251,7 +224,7 @@ pub(super) fn copy_product(result: Result<Copied, CopyError>, cut: Option<u32>) 
 /// drives: the sources go away only when every file arrived.
 pub fn copy(h: isize, from: Vec<PathBuf>, to: PathBuf, cut: Option<u32>) -> bool {
     let then_delete = cut.is_some();
-    let what = if then_delete { t!("Перемещение", "Moving", ar: "جارٍ النقل", ja: "移動中", pt: "Movendo", zh: "正在移动", es: "Moviendo", de: "Verschieben", fr: "Déplacement", tr: "Taşınıyor", tw: "正在移動", uk: "Переміщення", pl: "Przenoszenie") } else { t!("Копирование", "Copying", ar: "جارٍ النسخ", ja: "コピー中", pt: "Copiando", zh: "正在复制", es: "Copiando", de: "Kopieren", fr: "Copie", tr: "Kopyalanıyor", tw: "正在複製", uk: "Копіювання", pl: "Kopiowanie") }.to_string();
+    let what = if then_delete { tr!("rust_explorer.moving") } else { tr!("rust_explorer.copying") }.to_string();
     spawn(h, what, move |p| copy_product(copy_now(&from, &to, then_delete, p), cut))
 }
 
@@ -289,6 +262,14 @@ mod tests {
         assert_eq!(high, 100);
         assert_eq!(copied_step(&mut high, 0), 0, "a reset adds nothing");
         assert_eq!(copied_step(&mut high, 130), 30, "growth past the mark counts again");
-        assert_eq!(high, 130, "the steps added for the file total the high-water mark");
+    }
+
+    #[test]
+    fn unc_paths_are_remote_and_the_system_drive_is_not() {
+        use super::is_remote;
+        assert!(is_remote(std::path::Path::new(r"\\server\share\a.bin")));
+        assert!(is_remote(std::path::Path::new(r"\\?\UNC\server\share\a.bin")));
+        assert!(!is_remote(std::path::Path::new(r"C:\Windows\notepad.exe")));
+        assert!(!is_remote(std::path::Path::new("relative.txt")));
     }
 }

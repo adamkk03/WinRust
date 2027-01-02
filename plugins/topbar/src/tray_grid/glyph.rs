@@ -13,8 +13,9 @@ const RASTER_PX: i32 = 64;
 
 #[derive(Clone)]
 pub(super) struct GlyphMask {
-    w: i32,
-    h: i32,
+    pub(super) w: i32,
+    pub(super) h: i32,
+    pub(super) em_center_y: f32,
     alpha: Vec<u8>,
 }
 
@@ -94,6 +95,8 @@ unsafe fn rasterize_glyph_mask(face: &str, ch: char) -> Option<GlyphMask> {
         return None;
     }
     let old = SelectObject(dc, font);
+    let mut tm: TEXTMETRICW = zeroed();
+    let has_tm = GetTextMetricsW(dc, &mut tm) != 0;
     let one = FIXED { fract: 0, value: 1 };
     let zero = FIXED { fract: 0, value: 0 };
     let mat = MAT2 { eM11: one, eM12: zero, eM21: zero, eM22: one };
@@ -112,7 +115,13 @@ unsafe fn rasterize_glyph_mask(face: &str, ch: char) -> Option<GlyphMask> {
                         alpha.push(((g.min(64) as u32 * 255 + 32) / 64) as u8);
                     }
                 }
-                Some(GlyphMask { w: w as i32, h: h as i32, alpha })
+                let em_center_y = if has_tm {
+                    let em_mid_up = (tm.tmAscent - tm.tmInternalLeading - tm.tmDescent) as f32 * 0.5;
+                    gm.gmptGlyphOrigin.y as f32 - em_mid_up
+                } else {
+                    h as f32 * 0.5
+                };
+                Some(GlyphMask { w: w as i32, h: h as i32, em_center_y, alpha })
             } else {
                 None
             }
@@ -174,7 +183,54 @@ unsafe fn draw_tinted_mask(dc: HDC, mask: &GlyphMask, dst: RECT, color: u32) -> 
     ok
 }
 
-/// Draws a system status glyph fitted by its measured ink bounds into the shared DPI-only grid box.
+/// Fits a glyph ink box into `cell` so its optical axis (`em_center_y`) aligns with `cell`'s vertical center.
+/// Asymmetric protrusions (such as the charging bolt on Classic battery glyphs) extend past `target_h` inside
+/// `cell` without shrinking or shifting the main body; partial fragments outside the middle band fall back to
+/// geometric centering.
+pub(super) fn fit_optical_rect(
+    cell: RECT,
+    mask_w: i32,
+    mask_h: i32,
+    em_center_y: f32,
+    target_w: i32,
+    target_h: i32,
+) -> Option<RECT> {
+    let cell_w = cell.right - cell.left;
+    let cell_h = cell.bottom - cell.top;
+    if mask_w <= 0 || mask_h <= 0 || target_w <= 0 || target_h <= 0 || cell_w <= 0 || cell_h <= 0 {
+        return None;
+    }
+    let (mw, mh) = (mask_w as f32, mask_h as f32);
+    let in_band = em_center_y >= mh * 0.25 && em_center_y <= mh * 0.75;
+    let (anchor_y, body_h) = if in_band {
+        (em_center_y, (em_center_y.min(mh - em_center_y) * 2.0).max(1.0))
+    } else {
+        (mh * 0.5, mh)
+    };
+    let scale = (target_w as f32 / mw)
+        .min(target_h as f32 / body_h)
+        .min(cell_w as f32 / mw)
+        .min(cell_h as f32 / mh);
+    let rw = ((mw * scale).round() as i32).clamp(1, cell_w);
+    let rh = ((mh * scale).round() as i32).clamp(1, cell_h);
+    let left = cell.left + (cell_w - rw) / 2;
+    let anchor_px = anchor_y * (rh as f32 / mh);
+    let cell_mid_y = cell.top as f32 + cell_h as f32 * 0.5;
+    let top = ((cell_mid_y - anchor_px).round() as i32).clamp(cell.top, cell.bottom - rh);
+    Some(RECT { left, top, right: left + rw, bottom: top + rh })
+}
+
+/// Draws glyph `s` fitted into an explicit `w` x `h` box inside `cell` along its optical em-square axis, using the
+/// same anti-aliased GDI mask pipeline as the status icons. Returns the drawn size, or `None` when no mask exists.
+pub(crate) unsafe fn ink_glyph_sized(dc: HDC, s: &str, cell: RECT, w: i32, h: i32, color: u32) -> Option<(i32, i32)> {
+    let ch = s.chars().next().unwrap_or('\0');
+    let face = winrust_common::style::icon_face_for(ch);
+    let mask = measure_mask(face, ch)?;
+    let dst = fit_optical_rect(cell, mask.w, mask.h, mask.em_center_y, w.max(1), h.max(1))?;
+    draw_tinted_mask(dc, &mask, dst, color).then_some((dst.right - dst.left, dst.bottom - dst.top))
+}
+
+/// Draws a system status glyph fitted into the shared DPI-only grid box along its optical em-square axis.
 pub(crate) unsafe fn ink_glyph(dc: HDC, s: &str, cell: RECT, color: u32) -> (i32, i32) {
     let (bw, bh) = metrics().glyph_box();
     let scale = display_scale();
@@ -182,14 +238,11 @@ pub(crate) unsafe fn ink_glyph(dc: HDC, s: &str, cell: RECT, color: u32) -> (i32
     let cell_h = (cell.bottom - cell.top).max(1);
     let target_w = glyph_px_for_dpi(scale, bw).min(cell_w);
     let target_h = glyph_px_for_dpi(scale, bh).min(cell_h);
+    if let Some(dims) = ink_glyph_sized(dc, s, cell, target_w, target_h, color) {
+        return dims;
+    }
     let ch = s.chars().next().unwrap_or('\0');
     let face = winrust_common::style::icon_face_for(ch);
-    if let Some(mask) = measure_mask(face, ch)
-        && let Some((rw, rh)) = fit_scale((mask.w, mask.h), target_w, target_h)
-        && draw_tinted_mask(dc, &mask, center_rect(cell, rw, rh), color)
-    {
-        return (rw, rh);
-    }
     let fallback = fallback_glyph_font(face, glyph_px_for_dpi(scale, metrics().icon));
     let old = SelectObject(dc, fallback);
     text(dc, s, cell, color, DT_CENTER);

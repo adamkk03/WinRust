@@ -18,7 +18,7 @@ pub(crate) fn apply_folder_view(size: i32, thumbs: bool) {
     VIEW_SIZE.store(size, Relaxed);
     viewmode::size_set(size);
     let (px, old_px, himl, ghiml, main_list, glist) = ST.with_borrow(|st| {
-        (ui::sc(size), THUMB_PX.load(Relaxed), st.himl, st.ghiml, st.main_list, st.glist)
+        (thumb_px_for(size), THUMB_PX.load(Relaxed), st.himl, st.ghiml, st.main_list, st.glist)
     });
     if px != old_px {
         THUMB_PX.store(px, Relaxed);
@@ -45,7 +45,7 @@ pub(crate) fn apply_folder_view(size: i32, thumbs: bool) {
 /// The window came to a monitor with another scaling: the pictures are asked for again at their new size. Call before
 /// `ui::restyle`, which spaces them. A search still streaming in keeps its size: new pictures would stop it.
 pub(crate) fn rescale_thumbs() {
-    if !ST.with_borrow(|st| st.thumbs) || viewmode::list() || ui::sc(view_size()) == thumb() || search_live() { return; }
+    if !ST.with_borrow(|st| st.thumbs) || viewmode::list() || thumb_px_for(view_size()) == thumb() || search_live() { return; }
     reset_thumbs();
     apply_folder_view(view_size(), true);
 }
@@ -100,16 +100,7 @@ pub(super) fn set_thumbs_opt(h: HWND, on: bool, persist: bool) {
 }
 
 /// Explorer's "Decrease space between items": remembers the choice for the next windows and lays this one out anew (#1786).
-pub(crate) fn toggle_compact() {
-    let on = !compact::on();
-    compact::set(on);
-    let f = compact_marker();
-    if on {
-        if let Some(d) = f.parent() { let _ = fs::create_dir_all(d); }
-        let _ = fs::write(&f, "");
-    } else {
-        let _ = fs::remove_file(&f);
-    }
+pub(crate) fn apply_compact() {
     if desk() { return; } // the desktop lays its icons out itself
     let (main_list, glist, active) = ST.with_borrow(|st| (st.main_list, st.glist, st.list));
     if main_list.is_null() { return; }
@@ -120,6 +111,21 @@ pub(crate) fn toggle_compact() {
         if active != glist { InvalidateRect(main_list, ptr::null(), 0); }
     }
     ui::nav_dirty(); // the navigation pane rows are shorter or taller now
+}
+
+pub(crate) fn toggle_compact() {
+    let on = !compact::on();
+    compact::set(on);
+    let f = compact_marker();
+    if on {
+        if let Some(d) = f.parent() { let _ = fs::create_dir_all(d); }
+        let _ = fs::write(&f, "");
+    } else {
+        let _ = fs::remove_file(&f);
+    }
+    let _ = winrust_common::reg::set_dword(EXPLORER_ADV_KEY, "UseCompactMode", u32::from(on));
+    apply_compact();
+    broadcast_shell_state();
 }
 
 /// A details list's row pitch is the height of its state image list, and SysListView32 reads that height only when
@@ -167,7 +173,7 @@ pub(super) fn set_thumb_size_opt(h: HWND, size: i32, persist: bool) {
     viewmode::list_set(false);
     VIEW_SIZE.store(size, Relaxed);
     if persist && !ui::searching() && !in_zip() { folders::remember_view(h, &cur_dir(), (true, size)); }
-    let (px, on, himl, ghiml, main_list, glist) = ST.with_borrow(|st| (ui::sc(size), st.thumbs, st.himl, st.ghiml, st.main_list, st.glist));
+    let (px, on, himl, ghiml, main_list, glist) = ST.with_borrow(|st| (thumb_px_for(size), st.thumbs, st.himl, st.ghiml, st.main_list, st.glist));
     let mut relisted = false;
     if px != thumb() {
         THUMB_PX.store(px, Relaxed);

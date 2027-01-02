@@ -10,6 +10,7 @@ mod paint;
 mod window;
 mod input;
 mod motion;
+mod target;
 use layout::*;
 
 const EXIT: usize = PAGE_KEYS.len();
@@ -18,6 +19,9 @@ const N: usize = FULL + 1;
 const SHOW_ALL: usize = N; // context-menu command, never a focusable cell
 const REOPEN: u32 = WM_APP + 0x513;
 const SHORTCUT: u32 = WM_APP + 0x514;
+const COPY_APP_SEARCH: usize = 0x5752_4150;
+const COPY_SETTING: usize = 0x5752_5345;
+const OPEN_WANTED: u32 = WM_APP + 0x515;
 const PROP: &str = "WinRust.Settings.Mini.v2";
 
 #[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
@@ -51,6 +55,7 @@ thread_local! {
     static LAST: Cell<Option<(i32,i32)>> = const { Cell::new(None) };
     static PRESS: Cell<Option<usize>> = const { Cell::new(None) };
     static DISPLAY_DIRTY: Cell<bool> = const { Cell::new(false) };
+    static WANTED: Cell<Option<find::Hit>> = const { Cell::new(None) };
     static SWITCHING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -85,7 +90,7 @@ pub(crate) fn toggle_button() {
         PREF.set(next);
         APP.with_borrow_mut(|a| a.nav_hover = None);
     } else {
-        note(t!("Не удалось сохранить вид настроек.", "Could not save the Settings view.", ar: "تعذّر حفظ طريقة عرض الإعدادات.", ja: "設定の表示を保存できませんでした。", pt: "Não foi possível salvar a exibição das Configurações.", zh: "无法保存设置视图。", es: "No se pudo guardar la vista de Configuración.", de: "Die Einstellungsansicht konnte nicht gespeichert werden.", fr: "Impossible d’enregistrer la vue des paramètres.", tr: "Ayarlar görünümü kaydedilemedi.", tw: "無法儲存設定檢視。", ko: "설정 보기를 저장하지 못했습니다.", uk: "Не вдалося зберегти вигляд налаштувань.").into());
+        note(tr!("rust_settings.could_not_save_the_settings_view").into());
     }
 }
 
@@ -100,12 +105,11 @@ pub(crate) unsafe fn restore_mini(hwnd: HWND) { unsafe { window::collapse(hwnd, 
 
 pub(crate) unsafe fn startup(hwnd: HWND, show: SHOW_WINDOW_CMD) {
     unsafe { restore_mini(hwnd); }
-    if show == SW_SHOWMAXIMIZED {
-        if let Some((mut wp, client)) = SAVED.get() {
+    if show == SW_SHOWMAXIMIZED
+        && let Some((mut wp, client)) = SAVED.get() {
             wp.showCmd = SW_SHOWMAXIMIZED as u32;
             SAVED.set(Some((wp, client)));
         }
-    }
 }
 
 pub(crate) unsafe fn register(hwnd: HWND) {
@@ -114,7 +118,7 @@ pub(crate) unsafe fn register(hwnd: HWND) {
 
 /// A second launch only focuses the window and restarts the pulse. Page links
 /// carry an index, never an address in another process.
-pub(crate) unsafe fn reuse(old: HWND, page: Option<usize>) -> bool {
+pub(crate) unsafe fn reuse(old: HWND, page: Option<usize>, app_query: Option<&str>, find_bt: bool, setting: Option<&str>) -> bool {
     unsafe {
         let ours = !GetPropW(old,wide(PROP).as_ptr()).is_null();
         if !ours && page.is_some() { return false; }
@@ -122,7 +126,10 @@ pub(crate) unsafe fn reuse(old: HWND, page: Option<usize>) -> bool {
         let popup = GetLastActivePopup(old);
         winrust_common::fg::force(popup);
         if ours && popup == old && IsWindowEnabled(old)!=0 {
-            PostMessageW(old,REOPEN,page.map_or(0, |p| p+1),0);
+            if let Some(q) = app_query.filter(|q| page == Some(APPS_PAGE) && !q.is_empty())
+                && target::send(old, COPY_APP_SEARCH, q) { return true; }
+            if setting.is_some_and(|s| target::send(old, COPY_SETTING, s)) { return true; }
+            PostMessageW(old, REOPEN, page.map_or(0, |p| p + 1), find_bt as LPARAM);
         }
         true
     }
@@ -130,6 +137,10 @@ pub(crate) unsafe fn reuse(old: HWND, page: Option<usize>) -> bool {
 
 fn view_shortcut(own_focus: bool, ctrl: bool, other_modifiers: bool) -> bool {
     own_focus && ctrl && !other_modifiers
+}
+
+fn reopen_focus_search(mini_active: bool, can_switch: bool, pick_open: bool) -> bool {
+    !mini_active && can_switch && !pick_open
 }
 
 pub(crate) unsafe fn shortcut(hwnd: HWND, m: &MSG) -> bool {
@@ -152,12 +163,49 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
                 if wp > 0 && wp <= PAGE_KEYS.len() && window::can_switch(hwnd) {
                     if active() {
                         window::expand(hwnd, Some(wp-1));
-                    } else if APP.with_borrow(|a| a.home || a.page != wp-1) {
+                    } else if APP.with_borrow(|a| a.home || a.page != wp-1) || (wp == BT_PAGE + 1 && lp == 0 && bt::picker_open()) {
                         sidebar::close_search(hwnd);
-                        goto(hwnd,wp-1);
+                        goto(hwnd, wp - 1);
+                    }
+                    if wp == BT_PAGE + 1 && lp == 1 && !active() {
+                        sidebar::close_search(hwnd);
+                        find_bluetooth();
                     }
                 }
+                if reopen_focus_search(active(), window::can_switch(hwnd), APP.with_borrow(|a| a.pick.is_some())) {
+                    sidebar::focus_search(hwnd);
+                }
                 if IsIconic(hwnd)==0 && IsWindowVisible(hwnd)!=0 { motion::pulse(hwnd); }
+                return Some(0);
+            }
+            WM_COPYDATA if lp != 0 => {
+                let cds = std::ptr::read_unaligned(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
+                if cds.dwData == COPY_SETTING { return Some(target::take(hwnd, target::text(&cds)) as LRESULT); }
+                if cds.dwData == COPY_APP_SEARCH {
+                    if window::can_switch(hwnd)
+                        && let Some(q) = target::text(&cds).map(normalize_app_query).filter(|s| !s.is_empty()) {
+                            if active() {
+                                window::expand(hwnd, Some(APPS_PAGE));
+                            } else if APP.with_borrow(|a| a.home || a.page != APPS_PAGE) {
+                                sidebar::close_search(hwnd);
+                                goto(hwnd, APPS_PAGE);
+                            } else {
+                                sidebar::close_search(hwnd);
+                                APP.with_borrow_mut(|a| a.apps = None);
+                                if GetDlgItem(hwnd, APP_SEARCH).is_null() {
+                                    open_app_search(hwnd);
+                                }
+                                ext::read_programs(ping);
+                            }
+                            apply_app_query(hwnd, &q);
+                            if IsIconic(hwnd)==0 && IsWindowVisible(hwnd)!=0 { motion::pulse(hwnd); }
+                            return Some(1);
+                        }
+                    return Some(0);
+                }
+            }
+            OPEN_WANTED => {
+                target::open(hwnd);
                 return Some(0);
             }
             SHORTCUT => {
@@ -202,7 +250,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
                 if !SWITCHING.get() && IsIconic(hwnd)==0 { window::resize(hwnd); }
             }
-            WM_TIMER if wp==2 || wp==FILL_TIMER => {}
+            WM_TIMER if wp==2 || wp==FILL_TIMER || wp==LIST_TIMER => {}
             WM_REFRESH => {
                 // Keep asynchronous results, without rebuilding a hidden overview.
                 if let Some(note) = bt::take_note() {
@@ -251,5 +299,13 @@ mod tests {
         assert!(!view_shortcut(false, true, false));
         assert!(!view_shortcut(true, false, false));
         assert!(!view_shortcut(true, true, true));
+    }
+
+    #[test]
+    fn reopen_focuses_sidebar_search_only_in_unblocked_full_mode() {
+        assert!(reopen_focus_search(false, true, false));
+        assert!(!reopen_focus_search(true, true, false));
+        assert!(!reopen_focus_search(false, false, false));
+        assert!(!reopen_focus_search(false, true, true));
     }
 }

@@ -26,9 +26,9 @@ pub(super) unsafe fn on_lbutton_down(hw: HWND, lp: LPARAM) -> LRESULT {
                 }
                 TopAction::Video(video) => set_video(hw, video),
                 TopAction::Mode(m) => {
-                    if m == Mode::Full && ST.with_borrow(|slot| slot.as_ref().is_some_and(|s| auto_copy_on(s.video))) {
+                    if m == Mode::Full && let Some(kind) = ST.with_borrow(|slot| slot.as_ref().and_then(|s| auto_complete_kind(s.video))) {
                         set_mode(hw, m);
-                        complete(hw, CompleteKind::AutoCopy);
+                        complete(hw, kind);
                         return 0;
                     }
                     ST.with_borrow_mut(|slot| {
@@ -86,7 +86,7 @@ pub(super) unsafe fn on_lbutton_down(hw: HWND, lp: LPARAM) -> LRESULT {
     }
     let mut need_capture = false;
     let mut start_anim = false;
-    let mut auto_complete = false;
+    let mut auto_complete = None;
     ST.with_borrow_mut(|slot| {
         let Some(s) = slot.as_mut() else { return };
         if let (Some(tool), Some(sel)) = (s.tool, s.sel)
@@ -104,8 +104,8 @@ pub(super) unsafe fn on_lbutton_down(hw: HWND, lp: LPARAM) -> LRESULT {
         if text_tool::commit(s) {
             return;
         }
-        if s.mode == Mode::Full && s.tool.is_none() && s.sel.is_some() && auto_copy_on(s.video) {
-            auto_complete = true;
+        if s.mode == Mode::Full && s.tool.is_none() && s.sel.is_some() && let Some(kind) = auto_complete_kind(s.video) {
+            auto_complete = Some(kind);
             return;
         }
         if let Some(sel) = s.sel {
@@ -129,8 +129,8 @@ pub(super) unsafe fn on_lbutton_down(hw: HWND, lp: LPARAM) -> LRESULT {
                 s.strokes.clear();
                 s.undone.clear();
                 s.tool = None;
-                if auto_copy_on(s.video) {
-                    auto_complete = true;
+                if let Some(kind) = auto_complete_kind(s.video) {
+                    auto_complete = Some(kind);
                 } else {
                     s.sel_bar_at = Some(Instant::now());
                     start_anim = true;
@@ -138,12 +138,12 @@ pub(super) unsafe fn on_lbutton_down(hw: HWND, lp: LPARAM) -> LRESULT {
             }
             return;
         }
-        if s.sel.is_some() && !s.strokes.is_empty() {
+        if s.sel.is_some() && (!s.strokes.is_empty() || !s.undone.is_empty()) {
             s.drag = Some(DragKind::PendingNew(pt.0, pt.1));
             need_capture = true;
             return;
         }
-        s.drag = Some(DragKind::New(pt.0, pt.1));
+        s.drag = Some(DragKind::New(pt.0, pt.1, None));
         s.sel = Some(Rect::from_corners(pt, pt));
         s.sel_bar_at = None;
         s.strokes.clear();
@@ -151,7 +151,7 @@ pub(super) unsafe fn on_lbutton_down(hw: HWND, lp: LPARAM) -> LRESULT {
         s.tool = None;
         need_capture = true;
     });
-    if auto_complete { complete(hw, CompleteKind::AutoCopy); return 0; }
+    if let Some(kind) = auto_complete { complete(hw, kind); return 0; }
     if need_capture { SetCapture(hw); }
     if start_anim { SetTimer(hw, ANIM_TIMER, ANIM_TICK_MS, None); }
     InvalidateRect(hw, null(), 0);
@@ -174,21 +174,19 @@ pub(super) unsafe fn on_mouse_move(hw: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT 
             changed = true;
             return;
         }
-        if let Some(drag) = s.drag {
+        if let Some(drag) = &s.drag {
             if wp & 1 != 0 {
-                match drag {
+                match *drag {
                     DragKind::PendingNew(ax, ay) => {
-                        if (clamped.0 - ax).abs().max((clamped.1 - ay).abs()) < (DRAG_THRESHOLD_PX as f32 * s.scale).round() as i32 {
-                            return;
-                        }
-                        s.drag = Some(DragKind::New(ax, ay));
-                        s.sel = Some(Rect::from_corners((ax, ay), clamped));
+                        let r = Rect::from_corners((ax, ay), clamped);
+                        if !drag::replaces(r, s.scale) { return; }
+                        let previous = drag::Previous { sel: s.sel, tool: s.tool.take(),
+                            strokes: std::mem::take(&mut s.strokes), undone: std::mem::take(&mut s.undone) };
+                        s.drag = Some(DragKind::New(ax, ay, Some(previous)));
+                        s.sel = Some(r);
                         s.sel_bar_at = None;
-                        s.strokes.clear();
-                        s.undone.clear();
-                        s.tool = None;
                     }
-                    DragKind::New(ax, ay) => s.sel = Some(Rect::from_corners((ax, ay), clamped)),
+                    DragKind::New(ax, ay, _) => s.sel = Some(Rect::from_corners((ax, ay), clamped)),
                     DragKind::Resize { handle, orig } => {
                         s.sel = Some(ui::apply_resize(orig, handle, clamped, bounds));
                         cursor = handle_cursor(handle);
@@ -254,7 +252,7 @@ pub(super) unsafe fn on_mouse_move(hw: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT 
 
 pub(super) unsafe fn on_lbutton_up(hw: HWND) -> LRESULT {
     if !wnd::rbtn_cancel_armed() { ReleaseCapture(); }
-    let (mut changed, mut start_anim, mut auto_complete) = (false, false, false);
+    let (mut changed, mut start_anim, mut auto_complete) = (false, false, None);
     ST.with_borrow_mut(|slot| {
         let Some(s) = slot.as_mut() else { return };
         if s.top_pressed {
@@ -278,12 +276,14 @@ pub(super) unsafe fn on_lbutton_up(hw: HWND) -> LRESULT {
         }
         if let Some(drag) = s.drag.take() {
             if matches!(drag, DragKind::PendingNew(..)) { return; }
-            if s.sel.is_some_and(|r| r.w() < 12 || r.h() < 12) {
-                s.sel = None;
+            if s.sel.is_some_and(|r| !drag::valid(r)) {
+                if let DragKind::New(_, _, Some(prev)) = drag {
+                    (s.sel, s.tool, s.strokes, s.undone) = (prev.sel, prev.tool, prev.strokes, prev.undone);
+                } else { s.sel = None; }
                 s.sel_bar_at = None;
             } else if s.sel.is_some() {
-                if matches!(drag, DragKind::New(..)) && auto_copy_on(s.video) {
-                    auto_complete = true;
+                if matches!(drag, DragKind::New(..)) && let Some(kind) = auto_complete_kind(s.video) {
+                    auto_complete = Some(kind);
                 } else {
                     s.sel_bar_at = Some(Instant::now());
                     start_anim = true;
@@ -292,7 +292,7 @@ pub(super) unsafe fn on_lbutton_up(hw: HWND) -> LRESULT {
             changed = true;
         }
     });
-    if auto_complete { complete(hw, CompleteKind::AutoCopy); return 0; }
+    if let Some(kind) = auto_complete { complete(hw, kind); return 0; }
     if start_anim { SetTimer(hw, ANIM_TIMER, ANIM_TICK_MS, None); }
     if changed { InvalidateRect(hw, null(), 0); }
     0

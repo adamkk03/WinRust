@@ -77,6 +77,7 @@ fn show_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>, activate: b
         REM_TEXT.set(String::new());
         REM_EVERY.set(crate::rem::Every::Once);
         quick_time::dismiss();
+        crate::tray::hover::clear();
         REM_PAST.set(false);
         match k {
             Kind::Wifi => {
@@ -87,6 +88,7 @@ fn show_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>, activate: b
                 NET_READY.set(false);
                 // drop any stale radio refusal from before this panel opened
                 crate::quick::take_radio_denied();
+                WIFI_RESIZE_UNTIL.set(0);
                 crate::quick::refresh();
             }
             Kind::Bt => {
@@ -100,6 +102,7 @@ fn show_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>, activate: b
                 }
             }
             Kind::Mixer => mixer::on_open(),
+            Kind::Brightness => displays::on_open(),
             Kind::Quick => {
                 read_volume();
                 // a refusal that came back after the last panel closed is old news: do not open Settings for it now
@@ -113,10 +116,11 @@ fn show_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>, activate: b
                 crate::days::refresh();
             }
             Kind::Start => {
+                phone::refresh();
                 refresh_phys_kbd();
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
                 close_pin_group(null_mut(), false);
-                cancel_pin_drag(false);
+                cancel_pin_drag(null_mut(), false);
                 let empty = lock_apps().is_empty();
                 let stale = start_dirs_changed() || now_ms().saturating_sub(LAST_APPS_LOAD.load(Relaxed)) >= APPS_REFRESH_MS;
                 if catalog.is_none() && (empty || stale) && !APPS_LOADING.load(Acquire) {
@@ -214,8 +218,8 @@ fn show_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>, activate: b
             FLY.set(Some(k));
             FLY_HW.store(hw as isize, Release);
             if k == Kind::Cal { refresh_calendar(); }
-            if k == Kind::Start {
-                start_changed();
+            if matches!(k, Kind::Start | Kind::Menu) {
+                flyout_changed();
             }
             begin_state_reads(hw, k);
             hw
@@ -249,7 +253,7 @@ fn show_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>, activate: b
             unfocused_watch();
         }
         crate::liquid::note("open: focused");
-        if matches!(k, Kind::Quick | Kind::Wifi | Kind::Bt | Kind::Mixer | Kind::Cal) {
+        if matches!(k, Kind::Quick | Kind::Wifi | Kind::Bt | Kind::Night | Kind::Mixer | Kind::Brightness | Kind::Cal) {
             SetTimer(hw, 1, 1000, None);
         }
         if k == Kind::Cal && cal_reminders_on() { reset_caret_timer(hw); }

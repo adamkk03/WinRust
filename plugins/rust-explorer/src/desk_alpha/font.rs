@@ -1,6 +1,7 @@
 use super::*;
 use std::{cell::RefCell, mem::size_of};
 use crate::ui;
+use windows_sys::Win32::UI::HiDpi::SystemParametersInfoForDpi;
 
 // ---------- Native Icon Font & Per-Item Cached Shadowed Labels ----------
 
@@ -32,13 +33,17 @@ fn set_logfont_face(lf: &mut LOGFONTW, face: &str) {
 /// keeps labels proportional to the icons on 100% / 200% / 250% screens (and across monitors with
 /// different scaling) and preserves the display-scaled bounds in `desk_metrics::label_font_px`.
 pub(crate) unsafe fn desktop_logfont_for_dpi(dpi: u32) -> LOGFONTW {
-    let query_dpi = ui::dpi_default();
+    label_logfont(dpi, ui::dpi_default())
+}
+
+unsafe fn label_logfont(dpi: u32, query_dpi: u32) -> LOGFONTW {
     let (mut lf, base_face) = SYS_FONT.with_borrow_mut(|slot| {
-        if let Some((cached_dpi, face, lf)) = &*slot {
-            if *cached_dpi == query_dpi { return (*lf, face.clone()); }
-        }
+        if let Some((cached_dpi, face, lf)) = &*slot
+            && *cached_dpi == query_dpi { return (*lf, face.clone()); }
         let mut lf: LOGFONTW = std::mem::zeroed();
-        let got = SystemParametersInfoW(SPI_GETICONTITLELOGFONT, size_of::<LOGFONTW>() as u32, &mut lf as *mut _ as _, 0) != 0
+        // After switching displays, the implicit system DPI can still be the old one. Request
+        // the same DPI we divide by below, so the monitor scale is applied exactly once.
+        let got = SystemParametersInfoForDpi(SPI_GETICONTITLELOGFONT, size_of::<LOGFONTW>() as u32, &mut lf as *mut _ as _, 0, query_dpi) != 0
             && lf.lfFaceName[0] != 0;
         let face = if got {
             let end = lf.lfFaceName.iter().position(|&c| c == 0).unwrap_or(lf.lfFaceName.len());
@@ -101,10 +106,10 @@ pub(super) fn font_family_candidates(face: &str) -> Vec<String> {
     for s in [" Text", " Thin"].into_iter().chain(SUFFIXES) {
         let current = out.clone();
         for item in current {
-            if let Some(base) = item.strip_suffix(s).map(str::trim).filter(|b| !b.is_empty()) {
-                if !out.iter().any(|x| x.eq_ignore_ascii_case(base)) {
-                    out.push(base.to_string());
-                }
+            if let Some(base) = item.strip_suffix(s).map(str::trim).filter(|b| !b.is_empty())
+                && !out.iter().any(|x| x.eq_ignore_ascii_case(base))
+            {
+                out.push(base.to_string());
             }
         }
     }
@@ -265,13 +270,12 @@ pub(crate) fn wrap_label(text: &str, max_w: i32, max_lines: usize, measure: &dyn
     }
     let clipped = i < atoms.len();
     if lines.is_empty() { lines.push(String::new()); }
-    if clipped {
-        if let Some(last) = lines.last_mut() {
+    if clipped
+        && let Some(last) = lines.last_mut() {
             let ell = "\u{2026}";
             while !last.is_empty() && measure(&format!("{last}{ell}")) > max_w { last.pop(); }
             last.push_str(ell);
         }
-    }
     lines
 }
 
@@ -293,6 +297,16 @@ mod dpi_tests {
 
     fn stored_font_key() -> (String, u32, u32) {
         FONT_KEY.with_borrow(|k| k.clone())
+    }
+
+    #[test]
+    fn primary_dpi_switch_does_not_scale_a_label_twice() {
+        unsafe {
+            let normal = label_logfont(96, 96).lfHeight;
+            let other_primary = label_logfont(96, 192).lfHeight;
+            assert!((normal - other_primary).abs() <= 1);
+            assert_eq!(label_logfont(96, 96).lfHeight, normal);
+        }
     }
 
     #[test]
